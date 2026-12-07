@@ -513,3 +513,43 @@ def test_operator_signup_page_serves_html(client):
     assert r.status_code == 200
     assert "Register as an operator" in r.text
     assert "£60 to you" in r.text
+
+
+# --- operator document upload -------------------------------------------------
+
+def _signup_payload(**over):
+    body = {
+        "name": "Test Operator", "phone": "07700900123", "base_area": "Slough",
+        "registration": "AB12CDE", "declares_hire_reward": True, "consent": True,
+    }
+    body.update(over)
+    return body
+
+
+def test_document_upload_flow(client):
+    r = client.post("/operator-signups", json=_signup_payload())
+    assert r.status_code == 201, r.text
+    ref = r.json()["reference"]
+    assert r.json()["documents_url"] == "/operator-documents"
+    # wrong phone rejected
+    bad = client.post("/operator-documents", data={
+        "reference": ref, "phone": "07700900999", "doc_type": "driving_licence"},
+        files={"file": ("lic.jpg", b"fakejpg", "image/jpeg")})
+    assert bad.status_code == 403
+    # bad type rejected
+    bad2 = client.post("/operator-documents", data={
+        "reference": ref, "phone": "07700900123", "doc_type": "driving_licence"},
+        files={"file": ("lic.txt", b"text", "text/plain")})
+    assert bad2.status_code == 415
+    ok = client.post("/operator-documents", data={
+        "reference": ref, "phone": "07700 900123", "doc_type": "driving_licence"},
+        files={"file": ("lic.jpg", b"fakejpg", "image/jpeg")})
+    assert ok.status_code == 201, ok.text
+    st = client.get("/operator-documents/status", params={"reference": ref, "phone": "07700900123"})
+    assert st.status_code == 200
+    assert [d["doc_type"] for d in st.json()["documents"]] == ["driving_licence"]
+    admin = client.get(f"/operator-signups/{ref}/documents", headers=HEADERS)
+    assert admin.status_code == 200
+    assert admin.json()["documents"][0]["doc_type"] == "driving_licence"
+    page = client.get("/operator-documents")
+    assert page.status_code == 200 and "Upload your documents" in page.text

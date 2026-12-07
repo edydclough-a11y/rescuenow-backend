@@ -19,6 +19,10 @@ Contract:
   GET  /operator-signup      public operator sign-up page (HTML)
   POST /operator-signups     public operator self-registration (pending)
   GET  /operator-signups     list sign-ups (key required)
+  GET  /operator-documents   public document-upload page (HTML)
+  POST /operator-documents   upload licence/insurance photo (reference+phone)
+  GET  /operator-documents/status  uploaded doc types (reference+phone)
+  GET  /operator-signups/{ref}/documents  doc list + signed URLs (key)
   POST /drivers              register an operator
   GET  /drivers              list operators (area/vehicle/online filters)
   GET  /drivers/{id}         fetch one operator
@@ -79,6 +83,7 @@ import json
 import logging
 import math
 import os
+import time as _time
 import sqlite3
 import uuid
 from datetime import datetime, time, timezone
@@ -87,7 +92,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -396,6 +401,12 @@ class SQLiteStore:
                     details TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL, updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS driver_documents (
+                    id TEXT PRIMARY KEY, driver_id TEXT NOT NULL,
+                    doc_type TEXT NOT NULL, storage_path TEXT NOT NULL,
+                    verification_status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             row = conn.execute("SELECT id FROM pricing_rules WHERE name = 'Launch default'").fetchone()
@@ -566,6 +577,32 @@ class SQLiteStore:
             r["details"] = json.loads(r.get("details") or "{}")
             out.append(r)
         return out, len(rows)
+
+    def find_signup_by_reference(self, reference: str) -> Optional[dict[str, Any]]:
+        row = self._one("SELECT * FROM operator_signups WHERE reference = ?", (reference.strip().upper(),))
+        if row is None:
+            return None
+        row = dict(row)
+        row["details"] = json.loads(row.get("details") or "{}")
+        return row
+
+    def add_driver_document(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("driver_documents", row)
+        return self._one("SELECT * FROM driver_documents WHERE id = ?", (row["id"],))  # type: ignore[return-value]
+
+    def list_driver_documents(self, driver_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM driver_documents WHERE driver_id = ? ORDER BY created_at", (driver_id,))
+
+    def store_document_bytes(self, path: str, data: bytes, content_type: str) -> str:
+        base = Path(os.environ.get("RESCUENOW_DOC_DIR", "/tmp/rescuenow-docs"))
+        target = base / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return path
+
+    def document_signed_url(self, path: str) -> Optional[str]:
+        return None  # local files are not web-served; metadata only
+
 
     # -- jobs & quotes -----------------------------------------------------
     def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -812,6 +849,30 @@ class SupabaseStore:
             .order("created_at", desc=True).range(offset, offset + limit - 1).execute()
         )
         return list(res.data or []), int(res.count or 0)
+
+    def find_signup_by_reference(self, reference: str) -> Optional[dict[str, Any]]:
+        return self._row("operator_signups", reference=reference.strip().upper())
+
+    def add_driver_document(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("driver_documents", row)
+
+    def list_driver_documents(self, driver_id: str) -> list[dict[str, Any]]:
+        return self._rows("driver_documents", driver_id=driver_id)
+
+    def store_document_bytes(self, path: str, data: bytes, content_type: str) -> str:
+        self.client.storage.from_("driver-documents").upload(
+            path, data, {"content-type": content_type, "upsert": "true"}
+        )
+        return path
+
+    def document_signed_url(self, path: str) -> Optional[str]:
+        try:
+            res = self.client.storage.from_("driver-documents").create_signed_url(path, 3600)
+            return res.get("signedURL") or res.get("signed_url")
+        except Exception:
+            logger.exception("signed url failed for %s", path)
+            return None
+
 
     # -- jobs & quotes -----------------------------------------------------
     def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -1350,7 +1411,7 @@ $("f").addEventListener("submit",async e=>{
     const d=await r.json().catch(()=>({}));
     if(!r.ok){throw new Error(d.detail||"Something went wrong — please try again.")}
     $("ref").textContent=d.reference;
-    $("next").innerHTML=(d.next_steps||[]).map(s=>"<li>"+s+"</li>").join("");
+    $("next").innerHTML=(d.next_steps||[]).map(s=>"<li>"+s+"</li>").join("")+'<li><a href="/operator-documents?ref='+encodeURIComponent(d.reference)+'" style="font-weight:700">Upload your documents now →</a></li>';
     $("f").style.display="none"; document.querySelector(".steps").style.display="none";
     $("done").style.display="block"; window.scrollTo({top:0,behavior:"smooth"});
   }catch(ex){err.textContent=ex.message;err.style.display="block";go.disabled=false;go.textContent="Register as an operator"}
@@ -1361,12 +1422,104 @@ $("f").addEventListener("submit",async e=>{
 """
 
 
+
+OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — Upload your documents</title>
+<style>
+  :root{--navy:#0e1626;--amber:#ffb400;--ink:#101828;--mut:#5b6b82;--line:#d9e1ee;--ok:#0a7d4f;--err:#b3261e}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef2f8}
+  header{background:var(--navy);color:#fff;padding:22px 18px} header h1{margin:0;font-size:22px} header p{margin:6px 0 0;color:#c8d4ea;font-size:14px}
+  main{max-width:560px;margin:0 auto;padding:18px 14px 40px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
+  label{display:block;font-weight:600;font-size:14px;margin:12px 0 5px}
+  input,select{width:100%;padding:11px;border:1px solid var(--line);border-radius:9px;font-size:16px;background:#fff}
+  input[type=file]{padding:9px}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:var(--amber);color:#141414;font-size:16px;font-weight:700;margin-top:16px;cursor:pointer}
+  button:disabled{opacity:.55}
+  .hint{color:var(--mut);font-size:13px;margin-top:4px}
+  .err{display:none;background:#fdecea;color:var(--err);border:1px solid #f5c6c0;padding:10px 12px;border-radius:9px;font-size:14px;margin-top:12px}
+  .ok{display:none;background:#e8f7f0;color:var(--ok);border:1px solid #bfe6d4;padding:10px 12px;border-radius:9px;font-size:14px;margin-top:12px}
+  .docrow{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+  .badge{font-weight:700;font-size:12px;padding:3px 9px;border-radius:99px;background:#eef2f8;color:var(--mut)}
+  .badge.done{background:#e8f7f0;color:var(--ok)}
+</style>
+</head>
+<body>
+<header><h1>Rescue Now — documents</h1><p>Upload your licence and insurance so we can verify and activate you for paid jobs.</p></header>
+<main>
+  <div class="card">
+    <label for="ref">Your reference (e.g. RN-ABC123)</label>
+    <input id="ref" autocomplete="off" placeholder="RN-">
+    <label for="phone">Mobile number you registered with</label>
+    <input id="phone" inputmode="tel" autocomplete="tel" placeholder="07...">
+    <div id="status" style="margin-top:10px"></div>
+  </div>
+  <div class="card">
+    <label for="doctype">Document</label>
+    <select id="doctype">
+      <option value="driving_licence">Driving licence (front photo)</option>
+      <option value="insurance_certificate">Hire-and-reward insurance certificate</option>
+      <option value="mot_certificate">MOT certificate</option>
+      <option value="other">Other document</option>
+    </select>
+    <label for="file">Photo or PDF</label>
+    <input id="file" type="file" accept="image/*,.pdf">
+    <div class="hint">Clear, readable photo, whole document in frame. Max 10 MB. Your documents are stored privately and only used to verify you for dispatch.</div>
+    <button id="go" type="button">Upload document</button>
+    <div class="err" id="err"></div>
+    <div class="ok" id="ok"></div>
+  </div>
+  <p class="hint">Once your licence and insurance are uploaded, Mario verifies them and activates you. Nobody is dispatched before verification.</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const q=new URLSearchParams(location.search); if(q.get("ref")){$("ref").value=q.get("ref")}
+const LABELS={driving_licence:"Driving licence",insurance_certificate:"Hire-and-reward insurance",mot_certificate:"MOT certificate",other:"Other"};
+async function refresh(){
+  const ref=$("ref").value.trim(), phone=$("phone").value.trim();
+  if(!ref||!phone){$("status").innerHTML="";return}
+  try{
+    const r=await fetch("/operator-documents/status?reference="+encodeURIComponent(ref)+"&phone="+encodeURIComponent(phone));
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){$("status").innerHTML='<span class="hint">Reference + mobile not recognised yet.</span>';return}
+    const have=new Set((d.documents||[]).map(x=>x.doc_type));
+    $("status").innerHTML=["driving_licence","insurance_certificate","mot_certificate"].map(t=>
+      '<div class="docrow"><span>'+LABELS[t]+'</span><span class="badge'+(have.has(t)?" done":"")+'">'+(have.has(t)?"Uploaded ✓":"Needed")+'</span></div>').join("");
+  }catch(e){}
+}
+$("ref").addEventListener("change",refresh); $("phone").addEventListener("change",refresh);
+$("go").addEventListener("click",async()=>{
+  const err=$("err"),ok=$("ok"); err.style.display="none"; ok.style.display="none";
+  const ref=$("ref").value.trim(), phone=$("phone").value.trim(), f=$("file").files[0];
+  if(!ref||!phone){err.textContent="Enter your reference and mobile number first.";err.style.display="block";return}
+  if(!f){err.textContent="Choose a photo or PDF to upload.";err.style.display="block";return}
+  const fd=new FormData(); fd.append("reference",ref); fd.append("phone",phone); fd.append("doc_type",$("doctype").value); fd.append("file",f);
+  const go=$("go"); go.disabled=true; go.textContent="Uploading…";
+  try{
+    const r=await fetch("/operator-documents",{method:"POST",body:fd});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){throw new Error(d.detail||"Upload failed — please try again.")}
+    ok.textContent="Uploaded ✓ "+(LABELS[d.doc_type]||d.doc_type)+" received for "+d.reference+". Upload the next document, or you're done if both are in.";
+    ok.style.display="block"; $("file").value=""; refresh();
+  }catch(ex){err.textContent=ex.message;err.style.display="block"}
+  go.disabled=false; go.textContent="Upload document";
+});
+refresh();
+</script>
+</body>
+</html>
+"""
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.4.1")
+    app = FastAPI(title="Rescue Now API", version="1.5.0")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -1512,7 +1665,7 @@ def create_app(store: Any = None) -> FastAPI:
             "version": "1.4.1",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents"],
         }
 
     @app.get("/auth-check", tags=["health"])
@@ -1970,14 +2123,89 @@ def create_app(store: Any = None) -> FastAPI:
             "driver_id": driver["id"],
             "status": "pending_verification",
             "signup_recorded": signup_recorded,
-            "message": "You're registered with Rescue Now. Mario will message you on WhatsApp to collect your licence and insurance photos.",
+            "message": "You're registered with Rescue Now. Upload your licence and insurance photos now so Mario can verify and activate you.",
             "next_steps": [
-                "Send Mario a photo of your driving licence (front)",
-                "Send your hire-and-reward insurance certificate showing the expiry date",
+                "Upload a photo of your driving licence (front) on the documents page",
+                "Upload your hire-and-reward insurance certificate showing the expiry date",
                 "Mario verifies your documents and activates you for dispatch",
                 "Test dispatch call, then your first paid job",
             ],
+            "documents_url": "/operator-documents",
         }
+
+
+    # -- operator document upload ----------------------------------------------
+    _DOC_TYPES = {"driving_licence", "insurance_certificate", "mot_certificate", "other"}
+    _DOC_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+                "image/heic": "heic", "image/heif": "heif", "application/pdf": "pdf"}
+
+    def _verified_signup(reference: str, phone: str) -> dict[str, Any]:
+        signup = store.find_signup_by_reference(reference)
+        if signup is None:
+            raise HTTPException(status_code=404, detail="reference not recognised — check your sign-up reference")
+        driver = store.get_driver(signup["driver_id"]) if signup.get("driver_id") else None
+        registered = (driver or {}).get("phone") or (signup.get("details") or {}).get("phone") or ""
+        if _normalise_phone(phone) != _normalise_phone(registered):
+            raise HTTPException(status_code=403, detail="mobile number does not match this reference")
+        return signup
+
+    @app.get("/operator-documents", tags=["drivers"], include_in_schema=False)
+    def operator_documents_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(OPERATOR_DOCUMENTS_HTML)
+
+    @app.post("/operator-documents", tags=["drivers"], status_code=201)
+    async def upload_operator_document(
+        reference: str = Form(...), phone: str = Form(...), doc_type: str = Form(...),
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        if doc_type not in _DOC_TYPES:
+            raise HTTPException(status_code=422, detail="unknown document type")
+        ext = _DOC_EXT.get((file.content_type or "").lower())
+        if ext is None:
+            raise HTTPException(status_code=415, detail="please upload a photo (JPG/PNG) or PDF")
+        signup = _verified_signup(reference, phone)
+        data = await file.read()
+        if len(data) == 0:
+            raise HTTPException(status_code=422, detail="the file looks empty — please try again")
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="file is over 10 MB — please use a smaller photo")
+        driver_id = signup["driver_id"]
+        path = f"{driver_id}/{doc_type}-{int(_time.time())}.{ext}"
+        try:
+            store.store_document_bytes(path, data, file.content_type)
+            doc = store.add_driver_document({
+                "id": _new_id(), "driver_id": driver_id, "doc_type": doc_type,
+                "storage_path": path, "verification_status": "pending",
+                "created_at": _now_iso(),
+            })
+        except Exception:
+            logger.exception("document upload failed for %s", reference)
+            raise HTTPException(status_code=503, detail="upload failed on our side — please try again in a minute")
+        return {"reference": signup["reference"], "doc_type": doc_type, "document_id": doc["id"],
+                "status": "pending", "message": "Document received — Mario will verify it."}
+
+    @app.get("/operator-documents/status", tags=["drivers"])
+    def operator_documents_status(reference: str = Query(...), phone: str = Query(...)) -> dict[str, Any]:
+        signup = _verified_signup(reference, phone)
+        docs = store.list_driver_documents(signup["driver_id"])
+        return {"reference": signup["reference"],
+                "documents": [{"doc_type": d["doc_type"], "status": d.get("verification_status", "pending"),
+                               "uploaded_at": d.get("created_at")} for d in docs]}
+
+    @app.get("/operator-signups/{reference}/documents", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def list_signup_documents(reference: str) -> dict[str, Any]:
+        signup = store.find_signup_by_reference(reference)
+        if signup is None:
+            raise HTTPException(status_code=404, detail="reference not recognised")
+        docs = store.list_driver_documents(signup["driver_id"])
+        out = []
+        for d in docs:
+            out.append({"id": d["id"], "doc_type": d["doc_type"], "status": d.get("verification_status", "pending"),
+                        "uploaded_at": d.get("created_at"), "storage_path": d["storage_path"],
+                        "view_url": store.document_signed_url(d["storage_path"])})
+        return {"reference": signup["reference"], "driver_id": signup["driver_id"], "documents": out}
 
     @app.get("/operator-signups", tags=["drivers"], dependencies=[Depends(require_api_key)])
     def list_operator_signups(
