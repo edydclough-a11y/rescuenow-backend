@@ -1002,6 +1002,35 @@ class DriverPatch(BaseModel):
     is_active: Optional[bool] = None
 
 
+class RescueRequestIn(BaseModel):
+    """Public customer rescue request (emergency or planned movement).
+    Creates a customer + priced job in `requested` state for dispatch to
+    confirm by phone (card hold + operator assignment happen off-page)."""
+    name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=7, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=200)
+    request_type: str = "emergency"  # emergency | planned
+    job_type: str = "breakdown"      # breakdown | accident | no_start | transport_move
+    vehicle_class: str = "car"
+    vehicle_registration: Optional[str] = Field(default=None, max_length=20)
+    pickup_location: str = Field(min_length=3, max_length=300)
+    pickup_postcode: Optional[str] = Field(default=None, max_length=12)
+    dropoff_location: str = Field(min_length=3, max_length=300)
+    dropoff_postcode: Optional[str] = Field(default=None, max_length=12)
+    distance_miles: float = Field(ge=0, le=2000)
+    scheduled_at: Optional[datetime] = None
+    issue_description: Optional[str] = Field(default=None, max_length=2000)
+    # Triage — honest answers protect the customer's price (misdescription
+    # triggers the £75 attendance fee, stated on the page).
+    rolls_freely: Optional[bool] = None
+    wheels_attached: Optional[bool] = None
+    multistorey_or_underground: Optional[bool] = None
+    has_keys: Optional[bool] = None
+    accident_damage_affects_loading: Optional[bool] = None
+    consent: bool = False
+    website: Optional[str] = Field(default=None, max_length=200)  # honeypot
+
+
 class OperatorSignupIn(BaseModel):
     """Public operator self-registration. Creates a pending driver only;
     dispatch stays blocked until documents are verified and Mario approves."""
@@ -1040,6 +1069,134 @@ class PaymentIn(BaseModel):
     provider_payment_intent_id: Optional[str] = Field(default=None, max_length=200)
     refunded_pence: int = Field(default=0, ge=0, le=10_000_000)
 
+
+RESCUE_REQUEST_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — vehicle rescue &amp; transport, Slough &amp; Berkshire</title>
+<style>
+:root{--ink:#14202e;--accent:#e8590c;--line:#d8dee6;--mut:#5a6a7a}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:#f4f6f9}
+header{background:var(--ink);color:#fff;padding:26px 16px 20px}
+.wrap{max-width:680px;margin:0 auto;padding:0 4px}
+.brand{font-weight:800;letter-spacing:.06em;font-size:15px}
+h1{font-size:28px;line-height:1.15;margin:10px 0 8px}
+.sub{color:#c7d2df;margin:0 0 16px;font-size:15px;line-height:1.45}
+.deal{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.deal div{background:#1e2e42;border-radius:10px;padding:10px 12px}
+.deal b{display:block;font-size:20px;color:#ffb37a}
+.deal span{font-size:12.5px;color:#c7d2df;line-height:1.35}
+.assure{background:#fff4ec;border:1px solid #f3c9a8;border-radius:10px;padding:12px 14px;font-size:14px;line-height:1.5;margin-top:12px;color:#5c3a1e}
+main{padding:18px 16px 40px}
+form{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 16px}
+h2{font-size:17px;margin:18px 0 8px}h2:first-child{margin-top:0}
+label{display:block;font-size:13.5px;font-weight:600;margin:12px 0 4px}
+input,select,textarea{width:100%;padding:11px;border:1px solid var(--line);border-radius:9px;font-size:16px;background:#fff}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+.seg button{padding:12px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:15px;font-weight:600;cursor:pointer}
+.seg button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.tri{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+.tri button{padding:10px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:14px;cursor:pointer}
+.tri button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.q{background:#f0f6ff;border:1px solid #c9dcf5;border-radius:10px;padding:12px 14px;font-size:15px;margin-top:14px;display:none}
+.q b{font-size:20px}
+button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-size:17px;font-weight:700;cursor:pointer}
+.err{color:#b3261e;font-size:14px;margin-top:10px;display:none}
+.ok{display:none;background:#eaf7ee;border:1px solid #b7e2c2;border-radius:12px;padding:16px;font-size:15px;line-height:1.55}
+.small{font-size:12.5px;color:var(--mut);line-height:1.5;margin-top:12px}
+.hp{position:absolute;left:-9999px;top:-9999px}
+</style></head><body>
+<header><div class="wrap">
+  <div class="brand">RESCUE NOW</div>
+  <h1>Broken down? We&rsquo;ll come and get you.</h1>
+  <p class="sub">Emergency vehicle rescue and planned vehicle movements across Slough &amp; Berkshire. Fixed, transparent prices — no membership, no call-centre runaround.</p>
+  <div class="deal">
+    <div><b>£65</b><span>base price, first 5 miles included</span></div>
+    <div><b>£75</b><span>minimum fare — most local jobs land near it</span></div>
+    <div><b>£92.50</b><span>example: 17.5-mile car recovery, total</span></div>
+    <div><b>Fixed</b><span>price agreed before we dispatch — no surprises</span></div>
+  </div>
+  <div class="assure"><b>Honest description, honest price.</b> Your price is based on the vehicle condition you describe below. If the vehicle differs materially on arrival we may re-quote; if the job cannot proceed because of misdescription, incorrect location or no-show, the £75 attendance fee applies. A £75 card pre-authorisation is taken when dispatch confirms your booking — it counts toward your job price.</div>
+</div></header>
+<main><div class="wrap">
+<form id="f" novalidate>
+  <h2>What do you need?</h2>
+  <div class="seg" id="rtype">
+    <button type="button" data-v="emergency" class="on">Emergency — I need rescue now</button>
+    <button type="button" data-v="planned">Planned vehicle movement</button>
+  </div>
+  <div id="schedwrap" style="display:none"><label for="sched">Date &amp; time for the planned movement *</label><input id="sched" type="datetime-local"></div>
+  <label for="jtype">Situation</label><select id="jtype">
+    <option value="breakdown">Breakdown</option><option value="no_start">Won&rsquo;t start</option>
+    <option value="accident">Accident damage</option><option value="transport_move">Transport / move a vehicle</option>
+  </select>
+  <h2>Your vehicle</h2>
+  <div class="row">
+    <div><label for="vclass">Vehicle type</label><select id="vclass">
+      <option value="car">Car</option><option value="suv_4x4">SUV / 4x4</option>
+      <option value="van">Van</option><option value="motorcycle">Motorcycle</option>
+      <option value="motorhome_large">Motorhome / large</option></select></div>
+    <div><label for="reg">Registration</label><input id="reg" placeholder="AB12 CDE"></div>
+  </div>
+  <h2>Journey</h2>
+  <label for="pickup">Pickup location (where the vehicle is) *</label><input id="pickup" placeholder="Street, town, landmark">
+  <div class="row">
+    <div><label for="ppost">Pickup postcode</label><input id="ppost" placeholder="SL2 5HG"></div>
+    <div><label for="dpost">Destination postcode</label><input id="dpost" placeholder="SL1 1AA"></div>
+  </div>
+  <label for="dropoff">Destination (garage, home, buyer…) *</label><input id="dropoff" placeholder="Where should we take it?">
+  <label for="miles">Approx. distance in miles (pickup to destination) *</label><input id="miles" type="number" min="0" max="2000" step="0.5" placeholder="e.g. 12">
+  <div class="q" id="qbox">Your fixed price: <b id="qtotal"></b><div class="small" id="qdetail"></div></div>
+  <h2>Quick triage — honest answers protect your price</h2>
+  <label>Can the vehicle roll freely?</label><div class="tri" data-k="rolls_freely"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
+  <label>Are all wheels attached and inflated?</label><div class="tri" data-k="wheels_attached"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
+  <label>Is it in a multi-storey or underground car park?</label><div class="tri" data-k="multistorey_or_underground"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
+  <label>Do you have the keys?</label><div class="tri" data-k="has_keys"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
+  <label>Any accident damage affecting loading?</label><div class="tri" data-k="accident_damage_affects_loading"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
+  <label for="issue">What happened? (optional)</label><textarea id="issue" rows="3" placeholder="e.g. clutch gone, stuck in 2nd, safe on a side street"></textarea>
+  <h2>Your details</h2>
+  <label for="name">Full name *</label><input id="name" autocomplete="name" required>
+  <label for="phone">Mobile *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
+  <label for="email">Email</label><input id="email" type="email" autocomplete="email">
+  <label style="font-weight:400"><input type="checkbox" id="consent" style="width:auto"> I agree Rescue Now can contact me about this request and I accept the pricing and attendance-fee terms above. *</label>
+  <input class="hp" id="website" tabindex="-1" autocomplete="off">
+  <button class="go" type="submit" id="go">Request my rescue</button>
+  <div class="err" id="err"></div>
+  <p class="small">Rescue Now is a per-job recovery service, not breakdown-cover insurance. In a genuine emergency on a motorway or anywhere unsafe, call 999 first, then request us from a safe place.</p>
+</form>
+<div class="ok" id="ok"></div>
+</div></main>
+<script>
+let rtype="emergency"; const tri={};
+document.querySelectorAll("#rtype button").forEach(b=>b.onclick=()=>{rtype=b.dataset.v;document.querySelectorAll("#rtype button").forEach(x=>x.classList.toggle("on",x===b));document.getElementById("schedwrap").style.display=rtype==="planned"?"block":"none";document.getElementById("go").textContent=rtype==="planned"?"Book my planned movement":"Request my rescue";});
+document.querySelectorAll(".tri").forEach(g=>{g.querySelectorAll("button").forEach(b=>b.onclick=()=>{tri[g.dataset.k]=b.dataset.v==="true";g.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));});});
+async function quote(){const m=parseFloat(document.getElementById("miles").value);if(isNaN(m)||m<0)return;
+ const r=await fetch("/quotes",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({vehicle_class:document.getElementById("vclass").value,distance_miles:m})});
+ if(!r.ok)return;const d=await r.json();const q=d.quote||d;
+ document.getElementById("qbox").style.display="block";
+ document.getElementById("qtotal").textContent=q.total_gbp||("£"+(q.total_pence/100).toFixed(2));
+ document.getElementById("qdetail").textContent="Fixed price for "+m+" miles. Dispatch confirms the exact distance and price by phone before dispatch.";}
+document.getElementById("miles").addEventListener("change",quote);
+document.getElementById("vclass").addEventListener("change",quote);
+document.getElementById("f").addEventListener("submit",async e=>{e.preventDefault();
+ const err=document.getElementById("err");err.style.display="none";
+ const sched=document.getElementById("sched").value;
+ const body={name:document.getElementById("name").value.trim(),phone:document.getElementById("phone").value.trim(),
+ email:document.getElementById("email").value.trim()||null,request_type:rtype,job_type:document.getElementById("jtype").value,
+ vehicle_class:document.getElementById("vclass").value,vehicle_registration:document.getElementById("reg").value.trim()||null,
+ pickup_location:document.getElementById("pickup").value.trim(),pickup_postcode:document.getElementById("ppost").value.trim()||null,
+ dropoff_location:document.getElementById("dropoff").value.trim(),dropoff_postcode:document.getElementById("dpost").value.trim()||null,
+ distance_miles:parseFloat(document.getElementById("miles").value),scheduled_at:rtype==="planned"&&sched?new Date(sched).toISOString():null,
+ issue_description:document.getElementById("issue").value.trim()||null,consent:document.getElementById("consent").checked,
+ website:document.getElementById("website").value||null,...tri};
+ const r=await fetch("/rescue-requests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){err.textContent=(d.detail||"Something went wrong — please check the form and try again.");err.style.display="block";return;}
+ document.getElementById("f").style.display="none";const ok=document.getElementById("ok");ok.style.display="block";
+ ok.innerHTML="<b>Request received — reference "+d.reference+"</b><br>"+d.message+"<br><br>Your fixed price: <b>"+(d.quote.total_gbp||"")+"</b><br><br>"+d.next_steps.map(s=>"• "+s).join("<br>");});
+</script></body></html>
+"""
 
 OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
 <html lang="en-GB">
@@ -1207,7 +1364,7 @@ $("f").addEventListener("submit",async e=>{
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.3.0")
+    app = FastAPI(title="Rescue Now API", version="1.4.0")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -1350,10 +1507,10 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.3.0",
+            "version": "1.4.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests"],
         }
 
     @app.get("/auth-check", tags=["health"])
@@ -1841,6 +1998,113 @@ def create_app(store: Any = None) -> FastAPI:
                 },
             })
         return {"items": enriched, "total": total, "limit": limit, "offset": offset}
+
+    # -- customer rescue requests (public page) -----------------------------------
+    @app.get("/request-rescue", tags=["jobs"], include_in_schema=False)
+    def request_rescue_page():
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(RESCUE_REQUEST_PAGE_HTML)
+
+    @app.post("/rescue-requests", tags=["jobs"], status_code=201)
+    def create_rescue_request(body: RescueRequestIn) -> dict[str, Any]:
+        if body.website:
+            raise HTTPException(status_code=422, detail="submission rejected")
+        if not body.consent:
+            raise HTTPException(status_code=422, detail="please tick the consent box so we can contact you about your rescue")
+        if body.request_type not in ("emergency", "planned"):
+            raise HTTPException(status_code=422, detail="request_type must be emergency or planned")
+        if body.job_type not in JOB_TYPES:
+            raise HTTPException(status_code=422, detail=f"job_type must be one of {JOB_TYPES}")
+        if body.request_type == "planned" and body.scheduled_at is None:
+            raise HTTPException(status_code=422, detail="planned movements need a date and time")
+        digits = _normalise_phone(body.phone)
+        if len(digits) < 10:
+            raise HTTPException(status_code=422, detail="enter a valid UK mobile number")
+        if body.email and "@" not in body.email:
+            raise HTTPException(status_code=422, detail="enter a valid email address")
+        triage = {
+            "rolls_freely": body.rolls_freely,
+            "wheels_attached": body.wheels_attached,
+            "multistorey_or_underground": body.multistorey_or_underground,
+            "has_keys": body.has_keys,
+            "accident_damage_affects_loading": body.accident_damage_affects_loading,
+        }
+        triage_lines = []
+        labels = {
+            "rolls_freely": "Rolls freely", "wheels_attached": "All wheels attached/inflated",
+            "multistorey_or_underground": "Multi-storey/underground",
+            "has_keys": "Keys available", "accident_damage_affects_loading": "Damage affecting loading",
+        }
+        for key, value in triage.items():
+            if value is not None:
+                triage_lines.append(f"{labels[key]}: {'yes' if value else 'no'}")
+        access_notes = "Triage — " + "; ".join(triage_lines) if triage_lines else None
+        job_body = JobIn(
+            customer=CustomerIn(name=body.name.strip(), phone=body.phone.strip(), email=body.email),
+            vehicle_class=body.vehicle_class,
+            vehicle_registration=body.vehicle_registration,
+            job_type=body.job_type,
+            pickup_location=body.pickup_location, dropoff_location=body.dropoff_location,
+            pickup_postcode=body.pickup_postcode, dropoff_postcode=body.dropoff_postcode,
+            distance_miles=body.distance_miles, scheduled_at=body.scheduled_at,
+            issue_description=body.issue_description, access_notes=access_notes,
+        )
+        customer = store.find_or_create_customer(job_body.customer.name, job_body.customer.phone, job_body.customer.email)
+        rule, breakdown, _source = price(job_body)
+        job, quote = store_job_and_quote(job_body, customer, rule, breakdown)
+        job = store.update_job(job["id"], {"status": "requested"}) or job
+        store.update_quote_status(quote["id"], "accepted")
+        reference = "RNJ-" + job["id"].replace("-", "")[:6].upper()
+        store.add_event({
+            "id": _new_id(), "job_id": job["id"], "actor_id": None,
+            "event_type": "status_change", "from_status": "quoted", "to_status": "requested",
+            "lat": None, "lng": None,
+            "metadata": {"source": "request-rescue-page", "reference": reference,
+                         "request_type": body.request_type, "triage": triage},
+            "created_at": _now_iso(),
+        })
+        return {
+            "reference": reference,
+            "job_id": job["id"],
+            "status": "requested",
+            "request_type": body.request_type,
+            "quote": quote_view({**breakdown, **quote}),
+            "message": ("Your rescue request is in. Rescue Now dispatch will call you shortly "
+                        "to confirm details, take the £75 card pre-authorisation and assign "
+                        "your operator."),
+            "next_steps": [
+                "Keep your phone handy — dispatch calls to confirm pickup, destination and price",
+                "A £75 card pre-authorisation is taken at confirmation (it counts toward your job price)",
+                "Your operator's name, vehicle and ETA are sent once assigned",
+                "Price is based on the condition you described — if the vehicle differs materially on arrival we may re-quote, and the £75 attendance fee applies if the job cannot proceed",
+            ],
+        }
+
+    @app.get("/rescue-requests", tags=["jobs"], dependencies=[Depends(require_api_key)])
+    def list_rescue_requests(
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        jobs, total = store.list_jobs(status="requested", limit=limit, offset=offset)
+        items = []
+        for job in jobs:
+            view = job_view(job, full=True)
+            ref = None
+            for ev in view.get("events", []):
+                meta = ev.get("metadata") or {}
+                if isinstance(meta, str):
+                    try:
+                        meta = json.loads(meta)
+                    except ValueError:
+                        meta = {}
+                if meta.get("reference"):
+                    ref = meta["reference"]
+                    view["request_type"] = meta.get("request_type")
+                    view["triage"] = meta.get("triage")
+            view["reference"] = ref or ("RNJ-" + job["id"].replace("-", "")[:6].upper())
+            items.append(view)
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
 
     # -- stats ---------------------------------------------------------------------
     @app.get("/stats", tags=["stats"], dependencies=[Depends(require_api_key)])

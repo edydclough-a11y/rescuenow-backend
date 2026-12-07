@@ -446,6 +446,56 @@ def test_operator_signup_guards(client):
     assert r.status_code == 422
 
 
+RESCUE = {
+    "name": "Test Customer", "phone": "07700 900456", "email": "cust@example.co.uk",
+    "request_type": "emergency", "job_type": "breakdown", "vehicle_class": "car",
+    "vehicle_registration": "AB12 CDE",
+    "pickup_location": "Test Street, Slough", "pickup_postcode": "SL2 5HG",
+    "dropoff_location": "Test Garage, Windsor", "dropoff_postcode": "SL4 1AA",
+    "distance_miles": 17.5, "issue_description": "Clutch gone",
+    "rolls_freely": True, "wheels_attached": True,
+    "multistorey_or_underground": False, "has_keys": True,
+    "accident_damage_affects_loading": False, "consent": True,
+}
+
+
+def test_rescue_request_creates_requested_job(client):
+    r = client.post("/rescue-requests", json=RESCUE)  # public: no API key
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["reference"].startswith("RNJ-")
+    assert body["status"] == "requested"
+    assert body["quote"]["total_pence"] == 9250
+    job = client.get(f"/jobs/{body['job_id']}", headers=HEADERS).json()
+    assert job["status"] == "requested"
+    assert "Rolls freely: yes" in job["access_notes"]
+    assert "Multi-storey/underground: no" in job["access_notes"]
+
+
+def test_rescue_request_guards(client):
+    assert client.post("/rescue-requests", json=dict(RESCUE, consent=False)).status_code == 422
+    assert client.post("/rescue-requests", json=dict(RESCUE, website="spam")).status_code == 422
+    assert client.post("/rescue-requests", json=dict(RESCUE, request_type="planned")).status_code == 422
+    r = client.post("/rescue-requests", json=dict(
+        RESCUE, request_type="planned", job_type="transport_move",
+        scheduled_at="2026-12-20T10:00:00+00:00", phone="07700 900457"))
+    assert r.status_code == 201, r.text
+    assert r.json()["request_type"] == "planned"
+
+
+def test_rescue_request_list_and_page(client):
+    client.post("/rescue-requests", json=RESCUE)
+    assert client.get("/rescue-requests").status_code == 401
+    r = client.get("/rescue-requests", headers=HEADERS)
+    assert r.status_code == 200
+    item = r.json()["items"][0]
+    assert item["reference"].startswith("RNJ-")
+    assert item["triage"]["has_keys"] is True
+    page = client.get("/request-rescue")
+    assert page.status_code == 200
+    assert "Request my rescue" in page.text
+
+
 def test_operator_signup_list_requires_key_and_enriches(client):
     client.post("/operator-signups", json=SIGNUP)
     assert client.get("/operator-signups").status_code == 401
