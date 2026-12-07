@@ -118,6 +118,20 @@ provider, default `manual`), `status` (`requires_payment`,
 `provider_payment_intent_id`. The 80/20 split is computed from the job's
 quote. **Record-only — no card data is handled.**
 
+### Operator self-registration (v1.3.0)
+
+- `GET /operator-signup` — public mobile sign-up page (the link Mario sends operators).
+- `POST /operator-signups` — public; creates a **pending** driver + vehicle and a
+  sign-up log row, returns a reference (`RN-XXXXXX`). Duplicate mobile or vehicle
+  registration → 409. Honeypot + consent guard; optional invite code via
+  `RESCUENOW_SIGNUP_CODE` env (unset = open link). Nobody is dispatchable until
+  Mario verifies documents and approves via `PATCH /drivers/{id}`.
+- `GET /operator-signups` — key required; sign-ups enriched with driver summary.
+- Supabase: run `migrations/002_operator_signups.sql` once. The endpoint still
+  creates the pending driver if the table is missing (`signup_recorded: false`).
+- The same endpoint will back the FlutterFlow driver sign-up screen later, so
+  web sign-ups and in-app sign-ups land in one place.
+
 ### `POST /drivers`
 Register an operator (201): `name`, `phone`, `email`,
 `licence_categories`, `licence_expiry`, `service_area` (name, e.g.

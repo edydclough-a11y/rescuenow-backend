@@ -16,6 +16,9 @@ Contract:
   GET  /jobs/{id}            fetch one job (with its quote + payments)
   PATCH /jobs/{id}           status transitions + driver assignment
   POST /jobs/{id}/payment    record a payment (no card handling)
+  GET  /operator-signup      public operator sign-up page (HTML)
+  POST /operator-signups     public operator self-registration (pending)
+  GET  /operator-signups     list sign-ups (key required)
   POST /drivers              register an operator
   GET  /drivers              list operators (area/vehicle/online filters)
   GET  /drivers/{id}         fetch one operator
@@ -60,6 +63,10 @@ Auth:
     presented; jobs, drivers, payments and stats always require the key.
     Before real launch, replace the shared key with per-user auth tokens
     (the app already has Firebase sign-in) for job creation.
+  - Operator self-registration is public but creates a *pending* driver
+    only: no dispatch until Mario verifies licence + hire-and-reward
+    insurance and approves the driver (PATCH /drivers/{id}). The same
+    endpoint will back the in-app driver sign-up screen later.
 
 Payments are record-only: this service never touches card data. Real
 charging (Stripe PaymentIntents / Connect payouts) plugs in later; the
@@ -164,6 +171,13 @@ def _now_iso() -> str:
 
 def _new_id() -> str:
     return str(uuid.uuid4())
+
+
+def _normalise_phone(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if digits.startswith("44") and len(digits) >= 12:
+        digits = "0" + digits[2:]
+    return digits
 
 
 def _pence(value: Decimal) -> int:
@@ -376,6 +390,12 @@ class SQLiteStore:
                     status TEXT NOT NULL DEFAULT 'requires_payment',
                     created_at TEXT NOT NULL, updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS operator_signups (
+                    id TEXT PRIMARY KEY, driver_id TEXT REFERENCES users(id),
+                    reference TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending_verification',
+                    details TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
                 """
             )
             row = conn.execute("SELECT id FROM pricing_rules WHERE name = 'Launch default'").fetchone()
@@ -523,6 +543,29 @@ class SQLiteStore:
             fields["updated_at"] = _now_iso()
             self._update("driver_profiles", "user_id", driver_id, fields)
         return self.get_driver(driver_id)
+
+
+    def find_driver_by_phone(self, phone: str) -> Optional[dict[str, Any]]:
+        target = _normalise_phone(phone)
+        for row in self._all("SELECT id, phone FROM users WHERE role = 'driver'"):
+            if _normalise_phone(row["phone"]) == target:
+                return self.get_driver(row["id"])
+        return None
+
+    def create_operator_signup(self, row: dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        r["details"] = json.dumps(r.get("details") or {})
+        self._insert("operator_signups", r)
+        return self._one("SELECT * FROM operator_signups WHERE id = ?", (r["id"],))  # type: ignore[return-value]
+
+    def list_operator_signups(self, *, limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        rows = self._all("SELECT * FROM operator_signups ORDER BY created_at DESC")
+        out = []
+        for r in rows[offset:offset + limit]:
+            r = dict(r)
+            r["details"] = json.loads(r.get("details") or "{}")
+            out.append(r)
+        return out, len(rows)
 
     # -- jobs & quotes -----------------------------------------------------
     def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -752,6 +795,24 @@ class SupabaseStore:
             self._update("driver_profiles", "user_id", driver_id, profile_fields)
         return self.get_driver(driver_id)
 
+
+    def find_driver_by_phone(self, phone: str) -> Optional[dict[str, Any]]:
+        target = _normalise_phone(phone)
+        for u in self._rows("users", role="driver"):
+            if _normalise_phone(u.get("phone") or "") == target:
+                return self.get_driver(u["id"])
+        return None
+
+    def create_operator_signup(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("operator_signups", row)
+
+    def list_operator_signups(self, *, limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        res = (
+            self.client.table("operator_signups").select("*", count="exact")
+            .order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        )
+        return list(res.data or []), int(res.count or 0)
+
     # -- jobs & quotes -----------------------------------------------------
     def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
         row = {k: v for k, v in job.items() if v is not None or k in ("driver_id", "quote_id")}
@@ -941,6 +1002,36 @@ class DriverPatch(BaseModel):
     is_active: Optional[bool] = None
 
 
+class OperatorSignupIn(BaseModel):
+    """Public operator self-registration. Creates a pending driver only;
+    dispatch stays blocked until documents are verified and Mario approves."""
+    name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=7, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=200)
+    base_area: str = Field(min_length=2, max_length=80)  # town / postcode area
+    service_radius_miles: int = Field(default=30, ge=5, le=200)
+    hours_text: Optional[str] = Field(default=None, max_length=200)
+    licence_categories: list[str] = Field(default_factory=list, max_length=8)
+    licence_expiry: Optional[str] = None
+    hire_reward_expiry: Optional[str] = None
+    vehicles_carried_limit_gbp: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    declares_hire_reward: bool = False
+    vehicle_type: str = "flatbed"
+    vehicle_make: Optional[str] = Field(default=None, max_length=60)
+    vehicle_model: Optional[str] = Field(default=None, max_length=60)
+    registration: str = Field(min_length=2, max_length=20)
+    mot_expiry: Optional[str] = None
+    max_payload_kg: Optional[int] = Field(default=None, gt=0, le=50000)
+    has_winch: bool = False
+    has_jump_pack: bool = False
+    has_straps: bool = False
+    has_skates: bool = False
+    motorway_work: bool = False
+    consent: bool = False
+    invite_code: Optional[str] = Field(default=None, max_length=40)
+    website: str = Field(default="", max_length=200)  # honeypot: humans leave blank
+
+
 class PaymentIn(BaseModel):
     amount_pence: int = Field(gt=0, le=10_000_000)
     method: str = Field(default="manual", max_length=40)  # stored as provider
@@ -950,12 +1041,173 @@ class PaymentIn(BaseModel):
     refunded_pence: int = Field(default=0, ge=0, le=10_000_000)
 
 
+OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — Operator sign-up</title>
+<style>
+  :root{--navy:#0e1626;--navy2:#16233c;--amber:#ffb400;--ink:#101828;--mut:#5b6b82;--line:#d9e1ee;--ok:#0a7d4f;--err:#b3261e}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef2f8}
+  .hero{background:linear-gradient(160deg,var(--navy),var(--navy2));color:#fff;padding:28px 20px 22px}
+  .wrap{max-width:560px;margin:0 auto}
+  .brand{font-weight:800;letter-spacing:.14em;font-size:13px;color:var(--amber)}
+  h1{font-size:28px;line-height:1.15;margin:10px 0 8px}
+  .sub{color:#c7d3e8;font-size:15px;line-height:1.5;margin:0}
+  .deal{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}
+  .deal div{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:10px 12px}
+  .deal b{display:block;font-size:20px;color:#fff}.deal span{font-size:12.5px;color:#c7d3e8;line-height:1.35;display:block;margin-top:2px}
+  .assure{margin-top:12px;background:rgba(255,180,0,.13);border:1px solid rgba(255,180,0,.45);border-radius:12px;padding:12px 14px;font-size:14px;line-height:1.5;color:#ffe9b0}
+  .assure b{color:#fff}
+  main{padding:18px 16px 40px}
+  .steps{display:flex;gap:8px;margin:4px 0 14px;font-size:12.5px;color:var(--mut)}
+  .steps span{flex:1;background:#fff;border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+  .steps b{color:var(--ink)}
+  form{background:#fff;border:1px solid var(--line);border-radius:16px;padding:18px 16px}
+  h2{font-size:16px;margin:18px 0 10px} h2:first-child{margin-top:0}
+  label{display:block;font-size:13.5px;font-weight:600;margin:12px 0 5px}
+  input,select,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;font-size:16px;background:#fff}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .checks{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+  .checks label{font-weight:500;margin:0;display:flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:999px;padding:7px 11px;font-size:13.5px}
+  .checks input{width:auto}
+  .hint{font-size:12.5px;color:var(--mut);margin-top:4px;line-height:1.4}
+  .consent{display:flex;gap:10px;align-items:flex-start;margin-top:16px;font-size:13.5px;line-height:1.45}
+  .consent input{width:20px;height:20px;margin-top:1px;flex:none}
+  button{width:100%;margin-top:18px;background:var(--amber);color:#141414;border:0;border-radius:12px;padding:15px;font-size:17px;font-weight:800;cursor:pointer}
+  button:disabled{opacity:.55}
+  .err{display:none;margin-top:12px;background:#fdecea;color:var(--err);border:1px solid #f3c2bf;border-radius:10px;padding:10px 12px;font-size:14px;line-height:1.45}
+  .hp{position:absolute;left:-9999px;top:-9999px}
+  .done{display:none;background:#fff;border:1px solid var(--line);border-radius:16px;padding:22px 18px;text-align:left}
+  .done .ref{font-size:30px;font-weight:800;letter-spacing:.06em;color:var(--navy);background:#fff7e0;border:1px dashed var(--amber);border-radius:12px;padding:12px;text-align:center;margin:12px 0}
+  .done li{margin:7px 0;line-height:1.45;font-size:15px}
+  .foot{font-size:12.5px;color:var(--mut);line-height:1.5;margin-top:14px;text-align:center}
+</style>
+</head>
+<body>
+<header class="hero"><div class="wrap">
+  <div class="brand">RESCUE NOW · OPERATORS</div>
+  <h1>Get paid to rescue.<br>Sign up in 2 minutes.</h1>
+  <p class="sub">Recovery jobs around Slough &amp; Berkshire, sent to you by dispatch. No joining fee, no exclusivity — take jobs when you're free.</p>
+  <div class="deal">
+    <div><b>80%</b><span>of every job price is yours, paid weekly</span></div>
+    <div><b>£74</b><span>example: a 17.5-mile car job pays you £74.00</span></div>
+    <div><b>£65</b><span>base price incl. first 5 miles, then per mile</span></div>
+    <div><b>£75</b><span>minimum fare on every job — no job pays less</span></div>
+  </div>
+  <div class="assure"><b>You won't drive out for nothing.</b> If a customer misdescribes the vehicle and the job can't be done, you still get the £75 attendance payment — <b>£60 to you</b> — backed by the customer's card pre-authorisation. Just send arrival photos showing the real condition.</div>
+</div></header>
+<main><div class="wrap">
+  <div class="steps"><span><b>Step 1</b> — register here (2 min)</span><span><b>Step 2</b> — Mario messages you for licence + insurance photos</span></div>
+  <form id="f" novalidate>
+    <h2>About you</h2>
+    <label for="name">Full name *</label><input id="name" autocomplete="name" required>
+    <label for="phone">Mobile (WhatsApp) *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
+    <label for="email">Email</label><input id="email" type="email" autocomplete="email">
+    <div class="row">
+      <div><label for="base">Base town / postcode *</label><input id="base" placeholder="Slough SL2" required></div>
+      <div><label for="radius">Radius you'll travel (miles)</label><input id="radius" type="number" min="5" max="200" value="30"></div>
+    </div>
+    <label for="hours">Hours you're usually available</label><input id="hours" placeholder="e.g. Mon–Sat 07:00–19:00, nights OK">
+    <h2>Your vehicle</h2>
+    <div class="row">
+      <div><label for="vtype">Vehicle type *</label><select id="vtype">
+        <option value="flatbed">Flatbed / slide-bed</option><option value="tilt_slide">Tilt &amp; slide</option>
+        <option value="spec_lift">Spec lift</option><option value="trailer_4x4">4x4 + trailer</option>
+        <option value="motorcycle_carrier">Motorcycle carrier</option><option value="other">Other</option></select></div>
+      <div><label for="reg">Registration *</label><input id="reg" placeholder="AB12 CDE" required></div>
+    </div>
+    <div class="row">
+      <div><label for="make">Make</label><input id="make" placeholder="e.g. Iveco"></div>
+      <div><label for="model">Model</label><input id="model" placeholder="e.g. Daily"></div>
+    </div>
+    <div class="row">
+      <div><label for="payload">Max payload (kg)</label><input id="payload" type="number" min="1" placeholder="e.g. 3500"></div>
+      <div><label for="mot">MOT expiry</label><input id="mot" type="date"></div>
+    </div>
+    <label>Kit on board</label>
+    <div class="checks">
+      <label><input type="checkbox" id="winch"> Winch</label>
+      <label><input type="checkbox" id="jump"> Jump pack</label>
+      <label><input type="checkbox" id="straps"> Straps</label>
+      <label><input type="checkbox" id="skates"> Skates / dollies</label>
+      <label><input type="checkbox" id="motorway"> Motorway work</label>
+    </div>
+    <h2>Licence &amp; insurance</h2>
+    <label>Licence categories</label>
+    <div class="checks" id="cats">
+      <label><input type="checkbox" value="B"> B</label><label><input type="checkbox" value="B+E"> B+E</label>
+      <label><input type="checkbox" value="C1"> C1</label><label><input type="checkbox" value="C1+E"> C1+E</label>
+      <label><input type="checkbox" value="C"> C</label><label><input type="checkbox" value="C+E"> C+E</label>
+    </div>
+    <div class="row">
+      <div><label for="licexp">Licence expiry</label><input id="licexp" type="date"></div>
+      <div><label for="hrexp">Hire-and-reward insurance expiry</label><input id="hrexp" type="date"></div>
+    </div>
+    <label for="carried">Vehicles-carried cover limit (£)</label><input id="carried" type="number" min="0" placeholder="e.g. 50000">
+    <div class="checks"><label><input type="checkbox" id="declare"> I hold hire-and-reward insurance for recovery work</label></div>
+    <p class="hint">No documents, no dispatch — Mario checks your licence and insurance photos before your first job. That's what keeps the work legit for everyone.</p>
+    <label for="invite">Invite code (only if Mario gave you one)</label><input id="invite" autocomplete="off">
+    <input class="hp" id="website" tabindex="-1" autocomplete="off" aria-hidden="true">
+    <div class="consent"><input type="checkbox" id="consent"><span>I'm happy for Rescue Now to store these details and contact me about operator work. I understand I won't be dispatched until my documents are verified. *</span></div>
+    <div class="err" id="err"></div>
+    <button id="go" type="submit">Register as an operator</button>
+  </form>
+  <section class="done" id="done">
+    <h2 style="margin-top:0">You're registered.</h2>
+    <p style="margin:0">Your operator reference:</p>
+    <div class="ref" id="ref"></div>
+    <p style="margin:0 0 6px">What happens next:</p>
+    <ol id="next" style="margin:0;padding-left:20px"></ol>
+    <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
+  </section>
+  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: £65 base incl. first 5 miles, then per mile by vehicle, +25% out of hours (20:00–06:00), £75 minimum fare, £25 cancellation fee once you're en route. Operators keep 80%, paid weekly.</p>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+$("f").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const err=$("err"); err.style.display="none";
+  const cats=[...document.querySelectorAll("#cats input:checked")].map(i=>i.value);
+  const num=v=>{const n=parseInt(v,10);return isNaN(n)?null:n};
+  const body={
+    name:$("name").value.trim(), phone:$("phone").value.trim(), email:$("email").value.trim()||null,
+    base_area:$("base").value.trim(), service_radius_miles:num($("radius").value)||30,
+    hours_text:$("hours").value.trim()||null, licence_categories:cats,
+    licence_expiry:$("licexp").value||null, hire_reward_expiry:$("hrexp").value||null,
+    vehicles_carried_limit_gbp:num($("carried").value), declares_hire_reward:$("declare").checked,
+    vehicle_type:$("vtype").value, vehicle_make:$("make").value.trim()||null, vehicle_model:$("model").value.trim()||null,
+    registration:$("reg").value.trim(), mot_expiry:$("mot").value||null, max_payload_kg:num($("payload").value),
+    has_winch:$("winch").checked, has_jump_pack:$("jump").checked, has_straps:$("straps").checked,
+    has_skates:$("skates").checked, motorway_work:$("motorway").checked,
+    consent:$("consent").checked, invite_code:$("invite").value.trim()||null, website:$("website").value
+  };
+  if(!body.name||!body.phone||!body.base_area||!body.registration){err.textContent="Please fill in your name, mobile, base area and vehicle registration.";err.style.display="block";return}
+  if(!body.consent){err.textContent="Please tick the consent box so we can register you.";err.style.display="block";return}
+  const go=$("go"); go.disabled=true; go.textContent="Registering…";
+  try{
+    const r=await fetch("/operator-signups",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){throw new Error(d.detail||"Something went wrong — please try again.")}
+    $("ref").textContent=d.reference;
+    $("next").innerHTML=(d.next_steps||[]).map(s=>"<li>"+s+"</li>").join("");
+    $("f").style.display="none"; document.querySelector(".steps").style.display="none";
+    $("done").style.display="block"; window.scrollTo({top:0,behavior:"smooth"});
+  }catch(ex){err.textContent=ex.message;err.style.display="block";go.disabled=false;go.textContent="Register as an operator"}
+});
+</script>
+</body>
+</html>
+"""
+
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.2.0")
+    app = FastAPI(title="Rescue Now API", version="1.3.0")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -1098,10 +1350,10 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.2.0",
+            "version": "1.3.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups"],
         }
 
     @app.get("/auth-check", tags=["health"])
@@ -1456,6 +1708,139 @@ def create_app(store: Any = None) -> FastAPI:
         if fields.get("current_lat") is not None or fields.get("current_lng") is not None:
             profile_fields["location_updated_at"] = _now_iso()
         return store.update_driver(driver_id, profile_fields, user_fields)
+
+
+    # -- operator self-registration -------------------------------------------
+    @app.get("/operator-signup", tags=["drivers"], include_in_schema=False)
+    def operator_signup_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(OPERATOR_SIGNUP_HTML)
+
+    @app.post("/operator-signups", tags=["drivers"], status_code=201)
+    def create_operator_signup(body: OperatorSignupIn) -> dict[str, Any]:
+        # Public, but pending-only: a sign-up can never dispatch itself.
+        if body.website.strip():
+            raise HTTPException(status_code=422, detail="could not process this sign-up")
+        if not body.consent:
+            raise HTTPException(status_code=422, detail="please tick the consent box to register")
+        signup_code = os.environ.get("RESCUENOW_SIGNUP_CODE")
+        if signup_code and (body.invite_code or "").strip() != signup_code:
+            raise HTTPException(status_code=403, detail="invite code not recognised — check the code Mario sent you")
+        digits = _normalise_phone(body.phone)
+        if len(digits) < 10:
+            raise HTTPException(status_code=422, detail="enter a valid UK mobile number")
+        if body.email and "@" not in body.email:
+            raise HTTPException(status_code=422, detail="enter a valid email address")
+        if body.vehicle_type not in DRIVER_VEHICLE_TYPES:
+            raise HTTPException(status_code=422, detail=f"vehicle_type must be one of {DRIVER_VEHICLE_TYPES}")
+        from datetime import date as _date
+
+        for field in ("licence_expiry", "hire_reward_expiry", "mot_expiry"):
+            value = getattr(body, field)
+            if value:
+                try:
+                    _date.fromisoformat(value)
+                except ValueError:
+                    raise HTTPException(status_code=422, detail=f"{field} must be a date (YYYY-MM-DD)")
+        existing = store.find_driver_by_phone(body.phone)
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="this mobile number is already registered with Rescue Now — Mario will be in touch; no need to sign up twice",
+            )
+        area = store.find_service_area("Slough & Berkshire")
+        now = _now_iso()
+        user = {
+            "id": _new_id(), "name": body.name.strip(), "phone": body.phone.strip(),
+            "role": "driver", "email": (body.email or "").strip() or None, "created_at": now,
+        }
+        profile = {
+            "user_id": user["id"],
+            "licence_categories": [c.strip()[:10] for c in body.licence_categories if c.strip()],
+            "licence_expiry": body.licence_expiry,
+            "verification_status": "pending",
+            "service_area_id": area["id"] if area else None,
+            "base_lat": None, "base_lng": None,
+            "service_radius_km": round(body.service_radius_miles * 1.60934),
+            "is_online": False, "payouts_enabled": False,
+            "created_at": now, "updated_at": now,
+        }
+        vehicles = [{
+            "id": _new_id(), "driver_id": user["id"], "vehicle_type": body.vehicle_type,
+            "make": body.vehicle_make, "model": body.vehicle_model,
+            "registration": body.registration.upper().replace(" ", ""),
+            "max_payload_kg": body.max_payload_kg, "max_length_m": None,
+            "has_winch": body.has_winch, "low_clearance_capable": False,
+            "mot_expiry": body.mot_expiry, "insurance_expiry": body.hire_reward_expiry,
+            "is_active": True, "created_at": now, "updated_at": now,
+        }]
+        try:
+            driver = store.create_driver(user, profile, vehicles)
+        except Exception as exc:
+            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                raise HTTPException(status_code=409, detail="that vehicle registration is already registered — Mario will be in touch")
+            raise
+        reference = "RN-" + user["id"].replace("-", "")[:6].upper()
+        details = {
+            "reference": reference, "source": "operator-signup-page",
+            "base_area": body.base_area.strip(),
+            "service_radius_miles": body.service_radius_miles,
+            "hours_text": body.hours_text,
+            "hire_reward_expiry": body.hire_reward_expiry,
+            "vehicles_carried_limit_gbp": body.vehicles_carried_limit_gbp,
+            "declares_hire_reward": body.declares_hire_reward,
+            "kit": {"winch": body.has_winch, "jump_pack": body.has_jump_pack,
+                    "straps": body.has_straps, "skates": body.has_skates},
+            "motorway_work": body.motorway_work,
+        }
+        signup_recorded = True
+        try:
+            store.create_operator_signup({
+                "id": _new_id(), "driver_id": user["id"], "reference": reference,
+                "status": "pending_verification", "details": details,
+                "created_at": now, "updated_at": now,
+            })
+        except Exception:
+            # Driver row exists either way; the sign-up log is best-effort so a
+            # missing migration never loses an operator.
+            logger.exception("operator_signups insert failed for driver %s", user["id"])
+            signup_recorded = False
+        return {
+            "reference": reference,
+            "driver_id": driver["id"],
+            "status": "pending_verification",
+            "signup_recorded": signup_recorded,
+            "message": "You're registered with Rescue Now. Mario will message you on WhatsApp to collect your licence and insurance photos.",
+            "next_steps": [
+                "Send Mario a photo of your driving licence (front)",
+                "Send your hire-and-reward insurance certificate showing the expiry date",
+                "Mario verifies your documents and activates you for dispatch",
+                "Test dispatch call, then your first paid job",
+            ],
+        }
+
+    @app.get("/operator-signups", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def list_operator_signups(
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            items, total = store.list_operator_signups(limit=limit, offset=offset)
+        except Exception:
+            raise HTTPException(status_code=503, detail="operator_signups table not available — run migrations/002_operator_signups.sql")
+        enriched = []
+        for item in items:
+            driver = store.get_driver(item["driver_id"]) if item.get("driver_id") else None
+            enriched.append({
+                **item,
+                "driver": None if driver is None else {
+                    "id": driver["id"], "name": driver["name"], "phone": driver["phone"],
+                    "verification_status": driver["verification_status"],
+                    "vehicles": driver["vehicles"],
+                },
+            })
+        return {"items": enriched, "total": total, "limit": limit, "offset": offset}
 
     # -- stats ---------------------------------------------------------------------
     @app.get("/stats", tags=["stats"], dependencies=[Depends(require_api_key)])
