@@ -1,0 +1,323 @@
+"""Rescue Now backend tests — SQLite store, offline."""
+
+import os
+import tempfile
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+os.environ.pop("SUPABASE_URL", None)
+os.environ.pop("SUPABASE_KEY", None)
+
+from main import DEFAULT_PRICING_RULE, SQLiteStore, compute_quote, create_app
+
+API_KEY = "test-key-123"
+HEADERS = {"X-API-Key": API_KEY}
+CUSTOMER = {"name": "Test Customer", "phone": "07700900001"}
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    monkeypatch.setenv("RESCUENOW_API_KEY", API_KEY)
+    tmp = tempfile.mkdtemp()
+    store = SQLiteStore(os.path.join(tmp, "test.db"))
+    with TestClient(create_app(store)) as c:
+        yield c
+
+
+def quote(distance, vehicle_class="car", ooh=False, extras=None):
+    return compute_quote(DEFAULT_PRICING_RULE, vehicle_class, Decimal(str(distance)), ooh, extras)
+
+
+# ---------------------------------------------------------------------------
+# Pricing maths
+# ---------------------------------------------------------------------------
+
+def test_first_five_miles_included_then_minimum_fare():
+    q = quote(5)
+    assert q["mileage_pence"] == 0
+    assert q["base_fee_pence"] == 6500
+    assert q["total_pence"] == 7500  # £75 minimum fare
+    assert q["extras"][-1]["label"] == "minimum_fare_adjustment"
+
+
+def test_ten_mile_car_tow():
+    q = quote(10)
+    assert q["mileage_pence"] == 5 * 220
+    assert q["total_pence"] == 7600
+    assert q["driver_payout_pence"] == 6080
+    assert q["platform_fee_pence"] == 1520
+
+
+def test_slough_to_reading_example():
+    q = quote(17.5)
+    assert q["total_pence"] == 9250
+    assert q["driver_payout_pence"] == 7400
+    assert q["platform_fee_pence"] == 1850
+
+
+def test_long_distance_tier_beyond_30_miles():
+    q = quote(50)
+    # 25 charged miles at £2.20 + 20 at £1.60
+    assert q["tier1_miles"] == 25
+    assert q["tier2_miles"] == 20
+    assert q["mileage_pence"] == 25 * 220 + 20 * 160
+    assert q["total_pence"] == 15200
+
+
+def test_out_of_hours_uplift():
+    q = quote(10, ooh=True)
+    assert q["uplift_pence"] == 1900  # 25% of £76
+    assert q["total_pence"] == 9500
+
+
+def test_motorway_night_example_from_plan():
+    q = quote(20, ooh=True, extras=[{"label": "motorway_attendance", "amount_pence": 3500}])
+    assert q["total_pence"] == 16625
+    assert q["driver_payout_pence"] == 13300
+
+
+def test_vehicle_class_rates():
+    assert quote(10, "motorcycle")["mileage_pence"] == 5 * 180
+    assert quote(10, "suv_4x4")["mileage_pence"] == 5 * 260
+    assert quote(10, "van")["mileage_pence"] == 5 * 290
+    assert quote(10, "motorhome_large")["mileage_pence"] == 5 * 340
+
+
+def test_split_always_sums_to_total():
+    for distance in (0, 3, 7.3, 29.9, 30, 30.1, 120):
+        for ooh in (False, True):
+            q = quote(distance, ooh=ooh)
+            assert q["driver_payout_pence"] + q["platform_fee_pence"] == q["total_pence"]
+            assert q["total_pence"] == (
+                q["base_fee_pence"] + q["mileage_pence"] + q["uplift_pence"] + q["extras_pence"]
+            )
+
+
+# ---------------------------------------------------------------------------
+# API behaviour
+# ---------------------------------------------------------------------------
+
+def test_health(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "rescuenow"
+    assert body["auth"] == "enabled"
+    assert body["persistence"] == "sqlite"
+    assert r.headers.get("X-Request-ID")
+
+
+def test_auth_rejection_without_key(client):
+    assert client.get("/jobs").status_code == 401
+    assert client.post("/quotes", json={"distance_miles": 10}).status_code == 401
+    assert client.get("/jobs", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/jobs", headers=HEADERS).status_code == 200
+
+
+def test_compute_only_quote(client):
+    r = client.post("/quotes", headers=HEADERS, json={
+        "vehicle_class": "car", "distance_miles": 17.5, "out_of_hours": False,
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["stored"] is False
+    assert body["quote"]["total_pence"] == 9250
+    assert body["quote"]["total_gbp"] == "£92.50"
+
+
+def test_quote_from_coordinates(client):
+    r = client.post("/quotes", headers=HEADERS, json={
+        "pickup_lat": 51.5105, "pickup_lng": -0.595,
+        "dropoff_lat": 51.4543, "dropoff_lng": -0.9781,  # Slough -> Reading-ish
+        "out_of_hours": False,
+    })
+    assert r.status_code == 200
+    assert r.json()["distance_source"] == "estimated_from_coordinates"
+    assert r.json()["quote"]["distance_miles"] > 15
+
+
+def test_quote_requires_distance_or_coords(client):
+    r = client.post("/quotes", headers=HEADERS, json={"vehicle_class": "car"})
+    assert r.status_code == 422
+
+
+def make_job(client, distance=17.5):
+    r = client.post("/quotes", headers=HEADERS, json={
+        "vehicle_class": "car", "distance_miles": distance, "out_of_hours": False,
+        "pickup_location": "Slough", "dropoff_location": "Reading",
+        "customer": CUSTOMER,
+    })
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_stored_quote_creates_quoted_job(client):
+    body = make_job(client)
+    assert body["stored"] is True
+    assert body["job_status"] == "quoted"
+    r = client.get(f"/jobs/{body['job_id']}", headers=HEADERS)
+    job = r.json()
+    assert job["status"] == "quoted"
+    assert job["quote"]["total_pence"] == 9250
+    assert job["quote"]["status"] == "draft"
+
+
+def test_job_confirm_and_full_lifecycle(client):
+    body = make_job(client)
+    job_id = body["job_id"]
+    r = client.post("/jobs", headers=HEADERS, json={"job_id": job_id})
+    assert r.status_code == 201
+    assert r.json()["status"] == "requested"
+    assert r.json()["quote"]["status"] == "accepted"
+
+    driver = register_driver(client)
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "searching"})
+    assert r.status_code == 200
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                     json={"status": "assigned", "driver_id": driver["id"]})
+    assert r.status_code == 200
+    assert r.json()["assigned_at"]
+    for status in ("en_route_pickup", "arrived_pickup", "loaded",
+                   "en_route_dropoff", "delivered", "completed"):
+        r = client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": status})
+        assert r.status_code == 200, (status, r.text)
+        assert r.json()["status"] == status
+    job = client.get(f"/jobs/{job_id}", headers=HEADERS).json()
+    assert job["arrived_at"] and job["loaded_at"] and job["delivered_at"]
+    assert len(job["events"]) >= 8
+
+
+def test_invalid_transition_rejected(client):
+    body = make_job(client)
+    r = client.patch(f"/jobs/{body['job_id']}", headers=HEADERS, json={"status": "completed"})
+    assert r.status_code == 409
+    r = client.patch(f"/jobs/{body['job_id']}", headers=HEADERS, json={"status": "assigned"})
+    assert r.status_code == 409  # quoted -> assigned skips requested/searching
+
+
+def test_assign_requires_driver(client):
+    body = make_job(client)
+    client.post("/jobs", headers=HEADERS, json={"job_id": body["job_id"]})
+    client.patch(f"/jobs/{body['job_id']}", headers=HEADERS, json={"status": "searching"})
+    r = client.patch(f"/jobs/{body['job_id']}", headers=HEADERS, json={"status": "assigned"})
+    assert r.status_code == 422
+
+
+def test_cancellation_fee_only_once_en_route(client):
+    # Early cancel: free.
+    body = make_job(client)
+    r = client.patch(f"/jobs/{body['job_id']}", headers=HEADERS, json={"status": "cancelled"})
+    assert r.status_code == 200
+    assert r.json()["cancellation_fee_pence"] == 0
+    # En-route cancel: £25.
+    body = make_job(client)
+    job_id = body["job_id"]
+    client.post("/jobs", headers=HEADERS, json={"job_id": job_id})
+    client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "searching"})
+    driver = register_driver(client, phone="07700900077")
+    client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                 json={"status": "assigned", "driver_id": driver["id"]})
+    client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "en_route_pickup"})
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                     json={"status": "cancelled", "cancellation_reason": "customer no-show"})
+    assert r.status_code == 200
+    assert r.json()["cancellation_fee_pence"] == 2500
+    assert r.json()["cancelled_at"]
+
+
+def test_fresh_job_creation(client):
+    r = client.post("/jobs", headers=HEADERS, json={
+        "customer": CUSTOMER, "vehicle_class": "van", "distance_miles": 10,
+        "out_of_hours": False, "pickup_location": "Slough", "dropoff_location": "Windsor",
+        "issue_description": "Van non-start, flat battery suspected",
+    })
+    assert r.status_code == 201, r.text
+    job = r.json()
+    assert job["status"] == "requested"
+    assert job["quote"]["total_pence"] == 6500 + 5 * 290
+    assert job["customer_notes"] == "Van non-start, flat battery suspected"
+
+
+def register_driver(client, phone="07700900002", vehicle_type="flatbed", area="Slough & Berkshire"):
+    r = client.post("/drivers", headers=HEADERS, json={
+        "name": "Test Operator", "phone": phone, "service_area": area,
+        "licence_categories": ["B", "C1"],
+        "vehicles": [{
+            "vehicle_type": vehicle_type, "registration": f"AB{phone[-2:]} XYZ",
+            "has_winch": True, "max_payload_kg": 3500,
+        }],
+    })
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_driver_registration_and_filters(client):
+    driver = register_driver(client)
+    assert driver["verification_status"] == "pending"
+    assert driver["vehicles"][0]["vehicle_type"] == "flatbed"
+    assert driver["vehicles"][0]["has_winch"] is True
+
+    r = client.get("/drivers", headers=HEADERS, params={"vehicle_type": "flatbed"})
+    assert r.json()["total"] == 1
+    r = client.get("/drivers", headers=HEADERS, params={"vehicle_type": "spec_lift"})
+    assert r.json()["total"] == 0
+    r = client.get("/drivers", headers=HEADERS, params={"verification_status": "approved"})
+    assert r.json()["total"] == 0
+
+    r = client.patch(f"/drivers/{driver['id']}", headers=HEADERS,
+                     json={"verification_status": "approved", "is_online": True})
+    assert r.status_code == 200
+    assert r.json()["verification_status"] == "approved"
+    assert r.json()["is_online"] is True
+    r = client.get("/drivers", headers=HEADERS, params={"is_online": "true"})
+    assert r.json()["total"] == 1
+
+
+def test_driver_unknown_area_rejected(client):
+    r = client.post("/drivers", headers=HEADERS, json={
+        "name": "Nowhere Op", "phone": "07700900099", "service_area": "Atlantis",
+    })
+    assert r.status_code == 422
+
+
+def test_payment_record_split(client):
+    body = make_job(client)
+    job_id = body["job_id"]
+    r = client.post(f"/jobs/{job_id}/payment", headers=HEADERS, json={
+        "amount_pence": 9250, "method": "manual", "status": "captured",
+    })
+    assert r.status_code == 201, r.text
+    payment = r.json()
+    assert payment["driver_payout_pence"] == 7400
+    assert payment["platform_fee_pence"] == 1850
+    assert payment["amount_gbp"] == "£92.50"
+    job = client.get(f"/jobs/{job_id}", headers=HEADERS).json()
+    assert len(job["payments"]) == 1
+
+
+def test_stats(client):
+    body = make_job(client)
+    job_id = body["job_id"]
+    client.post(f"/jobs/{job_id}/payment", headers=HEADERS,
+                json={"amount_pence": 9250, "status": "captured"})
+    make_job(client, distance=10)
+    r = client.get("/stats", headers=HEADERS)
+    assert r.status_code == 200
+    stats = r.json()
+    assert stats["jobs_total"] == 2
+    assert stats["jobs_by_status"]["quoted"] == 2
+    assert stats["gross_revenue_pence"] == 9250
+    assert stats["platform_fees_pence"] == 1850
+    assert stats["driver_payouts_pence"] == 7400
+
+
+def test_pricing_endpoint(client):
+    r = client.get("/pricing", headers=HEADERS)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["rule"]["base_fee_pence"] == 6500
+    assert body["long_rate_pence"]["car"] == 160
+    assert body["min_fare_gbp"] == "£75.00"

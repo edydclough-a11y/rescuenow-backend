@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: rescuenow-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: SUPABASE_URL
+        value: https://auevpwujhrtgjtnemdmp.supabase.co
+      - key: SUPABASE_KEY
+        sync: false
+      - key: RESCUENOW_API_KEY
+        sync: false

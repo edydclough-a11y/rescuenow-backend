@@ -1,0 +1,1436 @@
+"""
+Rescue Now backend — vehicle recovery marketplace API.
+
+FastAPI service for Mario's Rescue Now (Allied Recovery) platform: instant
+fixed-price quotes, job lifecycle, operator (driver) registry, record-only
+payments and platform stats. Mario runs the platform; independent operators
+do the jobs.
+
+Contract:
+  GET  /                     health check
+  GET  /pricing              active pricing rule
+  POST /quotes               price a job (stores job+quote when customer
+                             details are supplied; compute-only otherwise)
+  POST /jobs                 create/confirm a job (from a quote, or fresh)
+  GET  /jobs                 list jobs (status/driver/customer filters)
+  GET  /jobs/{id}            fetch one job (with its quote + payments)
+  PATCH /jobs/{id}           status transitions + driver assignment
+  POST /jobs/{id}/payment    record a payment (no card handling)
+  POST /drivers              register an operator
+  GET  /drivers              list operators (area/vehicle/online filters)
+  GET  /drivers/{id}         fetch one operator
+  PATCH /drivers/{id}        availability / verification updates
+  GET  /stats                counts by status + revenue/payout totals
+  /docs                      Swagger UI
+
+Pricing (seeded rule "Launch default", all money in pence):
+  base fee £65 including the first 5 miles; per-mile by vehicle class
+  (motorcycle £1.80, car £2.20, SUV/4x4 £2.60, van £2.90, motorhome £3.40);
+  miles beyond 30 total at a reduced long-distance rate (car £1.60);
+  +25% out-of-hours (20:00-06:00 Europe/London, or explicit flag);
+  £75 minimum fare; operator payout 80%, platform fee 20%;
+  £25 cancellation fee once the operator is en route.
+
+Job lifecycle (matches the production DB trigger):
+  quoted -> requested -> searching -> assigned -> en_route_pickup ->
+  arrived_pickup -> loaded -> en_route_dropoff -> delivered -> completed
+  searching -> failed_no_driver -> searching; assigned -> searching
+  (driver drop); cancelled reachable from any non-terminal state.
+
+Persistence:
+  - Supabase (Postgres via supabase-py) when SUPABASE_URL and SUPABASE_KEY
+    are set. Matches the Allied-recovery-db schema (19 tables, RLS; the
+    backend connects with the secret key, which bypasses RLS). All DB
+    labels are lowercase, so no label translation is needed. Quotes
+    require a job row (quotes.job_id NOT NULL), so a stored quote always
+    creates its job in `quoted` status first.
+  - Local SQLite fallback otherwise, mirroring the same tables, so the
+    service runs anywhere with zero configuration and tests stay offline.
+
+Auth:
+  - X-API-Key header checked against RESCUENOW_API_KEY when that env var
+    is set. When unset the API runs in documented dev mode (no auth) so
+    local testing works out of the box. Set the key before deploying
+    publicly.
+
+Payments are record-only: this service never touches card data. Real
+charging (Stripe PaymentIntents / Connect payouts) plugs in later; the
+payments table already carries provider fields for it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sqlite3
+import uuid
+from datetime import datetime, time, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("rescuenow")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB_PATH = str(BASE_DIR / "rescuenow.db")
+LONDON = ZoneInfo("Europe/London")
+
+VEHICLE_CLASSES = ("motorcycle", "car", "suv_4x4", "van", "motorhome_large")
+JOB_TYPES = ("breakdown", "accident", "no_start", "transport_move")
+DRIVER_VEHICLE_TYPES = (
+    "flatbed", "spec_lift", "tilt_slide", "trailer_4x4", "motorcycle_carrier", "other",
+)
+VERIFICATION_STATUSES = ("pending", "approved", "suspended", "rejected")
+PAYMENT_STATUSES = (
+    "requires_payment", "pre_authorised", "captured",
+    "cancelled", "refunded", "partially_refunded", "failed",
+)
+
+JOB_STATUSES = (
+    "quoted", "requested", "searching", "assigned", "en_route_pickup",
+    "arrived_pickup", "loaded", "en_route_dropoff", "delivered",
+    "completed", "cancelled", "failed_no_driver",
+)
+TERMINAL_STATUSES = ("completed", "cancelled")
+# Allowed forward transitions; `cancelled` is added for every non-terminal
+# state at validation time.
+TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "quoted": ("requested",),
+    "requested": ("searching",),
+    "searching": ("assigned", "failed_no_driver"),
+    "failed_no_driver": ("searching",),
+    "assigned": ("en_route_pickup", "searching"),
+    "en_route_pickup": ("arrived_pickup",),
+    "arrived_pickup": ("loaded",),
+    "loaded": ("en_route_dropoff",),
+    "en_route_dropoff": ("delivered",),
+    "delivered": ("completed",),
+    "completed": (),
+    "cancelled": (),
+}
+# Cancellation fee applies once the operator is rolling (plan §4).
+FEE_FROM_STATUSES = ("en_route_pickup", "arrived_pickup", "loaded", "en_route_dropoff")
+
+INCLUDED_MILES = Decimal("5")       # first 5 miles inside the base fee
+TIER_BREAK_MILES = Decimal("30")    # reduced rate beyond 30 total miles
+# Long-distance per-mile rates (pence) beyond 30 total miles. Car £1.60 is
+# the plan figure; other classes scale by the same 160/220 ratio, rounded
+# to the nearest 10p.
+LONG_RATE_PENCE = {
+    "motorcycle": 130, "car": 160, "suv_4x4": 190, "van": 210, "motorhome_large": 250,
+}
+ROAD_FACTOR = Decimal("1.25")  # straight-line -> road estimate when only coords given
+
+DEFAULT_PRICING_RULE: dict[str, Any] = {
+    "name": "Launch default",
+    "base_fee_pence": 6500,
+    "per_mile_pence": {
+        "motorcycle": 180, "car": 220, "suv_4x4": 260, "van": 290, "motorhome_large": 340,
+    },
+    "ooh_uplift_pct": 25,
+    "ooh_start": "20:00",
+    "ooh_end": "06:00",
+    "driver_payout_pct": 80,
+    "min_fare_pence": 7500,
+    "cancellation_fee_pence": 2500,
+    "waiting_fee_per_10min_pence": 1000,
+    "is_active": True,
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _pence(value: Decimal) -> int:
+    return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def gbp(pence: int) -> str:
+    return f"£{pence / 100:,.2f}"
+
+
+def haversine_miles(lat1: float, lng1: float, lat2: float, lng2: float) -> Decimal:
+    r = 3958.8  # Earth radius, miles
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return Decimal(str(2 * r * math.asin(math.sqrt(a))))
+
+
+def is_out_of_hours(when: datetime, rule: dict[str, Any]) -> bool:
+    """OOH window wraps midnight (default 20:00-06:00 Europe/London)."""
+    local = when.astimezone(LONDON).time()
+    start = time.fromisoformat(str(rule.get("ooh_start", "20:00"))[:5])
+    end = time.fromisoformat(str(rule.get("ooh_end", "06:00"))[:5])
+    if start <= end:
+        return start <= local < end
+    return local >= start or local < end
+
+
+def compute_quote(
+    rule: dict[str, Any],
+    vehicle_class: str,
+    distance_miles: Decimal,
+    out_of_hours: bool,
+    extras: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Itemised fare in pence. Pure function; the quotes table CHECKs
+    (total = parts, payout + fee = total) hold by construction."""
+    extras = list(extras or [])
+    base = int(rule["base_fee_pence"])
+    rate = int(rule["per_mile_pence"][vehicle_class])
+    long_rate = LONG_RATE_PENCE[vehicle_class]
+
+    charged = max(Decimal("0"), distance_miles - INCLUDED_MILES)
+    tier1_miles = min(charged, TIER_BREAK_MILES - INCLUDED_MILES)
+    tier2_miles = charged - tier1_miles
+    mileage = _pence(tier1_miles * rate + tier2_miles * long_rate)
+
+    extras_pence = sum(int(e["amount_pence"]) for e in extras)
+    subtotal = base + mileage + extras_pence
+    uplift = _pence(Decimal(subtotal) * Decimal(str(rule["ooh_uplift_pct"])) / 100) if out_of_hours else 0
+    total = subtotal + uplift
+
+    min_fare = int(rule["min_fare_pence"])
+    if total < min_fare:
+        adjustment = min_fare - total
+        extras.append({"label": "minimum_fare_adjustment", "amount_pence": adjustment})
+        extras_pence += adjustment
+        total = min_fare
+
+    payout = _pence(Decimal(total) * Decimal(str(rule["driver_payout_pct"])) / 100)
+    return {
+        "vehicle_class": vehicle_class,
+        "distance_miles": float(distance_miles),
+        "included_miles": float(INCLUDED_MILES),
+        "charged_miles": float(charged),
+        "tier1_miles": float(tier1_miles),
+        "tier2_miles": float(tier2_miles),
+        "per_mile_pence": rate,
+        "long_rate_pence": long_rate,
+        "base_fee_pence": base,
+        "mileage_pence": mileage,
+        "extras": extras,
+        "extras_pence": extras_pence,
+        "out_of_hours": out_of_hours,
+        "uplift_pence": uplift,
+        "total_pence": total,
+        "driver_payout_pence": payout,
+        "platform_fee_pence": total - payout,
+        "cancellation_fee_pence": int(rule["cancellation_fee_pence"]),
+    }
+
+
+def quote_view(q: dict[str, Any]) -> dict[str, Any]:
+    """Add human-readable GBP strings alongside the pence integers."""
+    out = dict(q)
+    for field in ("base_fee_pence", "mileage_pence", "uplift_pence", "extras_pence",
+                  "total_pence", "driver_payout_pence", "platform_fee_pence"):
+        if field in out and out[field] is not None:
+            out[field.replace("_pence", "_gbp")] = gbp(int(out[field]))
+    return out
+
+
+class NotFoundError(Exception):
+    pass
+
+
+class ConflictError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# SQLite store (zero-config fallback + tests)
+# --------------------------------------------------------------------------
+
+class SQLiteStore:
+    persistence = "sqlite"
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL,
+                    role TEXT NOT NULL, email TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                    rating_avg REAL, jobs_completed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS service_areas (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, centre_lat REAL NOT NULL,
+                    centre_lng REAL NOT NULL, radius_km INTEGER NOT NULL DEFAULT 30,
+                    is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS driver_profiles (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id),
+                    licence_categories TEXT NOT NULL DEFAULT '[]', licence_expiry TEXT,
+                    verification_status TEXT NOT NULL DEFAULT 'pending',
+                    service_area_id TEXT, base_lat REAL, base_lng REAL,
+                    service_radius_km INTEGER NOT NULL DEFAULT 25,
+                    is_online INTEGER NOT NULL DEFAULT 0,
+                    current_lat REAL, current_lng REAL, location_updated_at TEXT,
+                    payouts_enabled INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS driver_vehicles (
+                    id TEXT PRIMARY KEY, driver_id TEXT NOT NULL REFERENCES users(id),
+                    vehicle_type TEXT NOT NULL, make TEXT, model TEXT,
+                    registration TEXT NOT NULL UNIQUE, max_payload_kg INTEGER,
+                    max_length_m REAL, has_winch INTEGER NOT NULL DEFAULT 0,
+                    low_clearance_capable INTEGER NOT NULL DEFAULT 0,
+                    mot_expiry TEXT, insurance_expiry TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS vehicles (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+                    make TEXT, model TEXT, registration TEXT,
+                    vehicle_class TEXT NOT NULL DEFAULT 'car', fuel_type TEXT,
+                    year INTEGER, colour TEXT, notes TEXT, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pricing_rules (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, base_fee_pence INTEGER NOT NULL,
+                    per_mile_pence TEXT NOT NULL, ooh_uplift_pct REAL NOT NULL DEFAULT 25,
+                    ooh_start TEXT NOT NULL DEFAULT '20:00', ooh_end TEXT NOT NULL DEFAULT '06:00',
+                    driver_payout_pct REAL NOT NULL DEFAULT 80,
+                    min_fare_pence INTEGER NOT NULL DEFAULT 7500,
+                    cancellation_fee_pence INTEGER NOT NULL DEFAULT 2500,
+                    waiting_fee_per_10min_pence INTEGER NOT NULL DEFAULT 1000,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    effective_from TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES users(id),
+                    driver_id TEXT, pickup_location TEXT NOT NULL, dropoff_location TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'quoted', vehicle_id TEXT, organisation_id TEXT,
+                    job_type TEXT NOT NULL DEFAULT 'breakdown',
+                    pickup_lat REAL, pickup_lng REAL, dropoff_lat REAL, dropoff_lng REAL,
+                    pickup_postcode TEXT, dropoff_postcode TEXT, distance_miles REAL,
+                    scheduled_at TEXT, customer_notes TEXT, access_notes TEXT,
+                    booked_for_name TEXT, booked_for_phone TEXT,
+                    assigned_at TEXT, arrived_at TEXT, loaded_at TEXT, delivered_at TEXT,
+                    cancelled_at TEXT, cancelled_by TEXT, cancellation_reason TEXT,
+                    quote_id TEXT, created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS quotes (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    pricing_rule_id TEXT, vehicle_class TEXT NOT NULL,
+                    distance_miles REAL NOT NULL, base_fee_pence INTEGER NOT NULL,
+                    mileage_pence INTEGER NOT NULL, uplift_pence INTEGER NOT NULL DEFAULT 0,
+                    extras_pence INTEGER NOT NULL DEFAULT 0, extras TEXT NOT NULL DEFAULT '[]',
+                    total_pence INTEGER NOT NULL, driver_payout_pence INTEGER NOT NULL,
+                    platform_fee_pence INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+                    expires_at TEXT, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS job_events (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    actor_id TEXT, event_type TEXT NOT NULL, from_status TEXT, to_status TEXT,
+                    lat REAL, lng REAL, metadata TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS payments (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    customer_id TEXT NOT NULL REFERENCES users(id),
+                    provider TEXT NOT NULL DEFAULT 'manual',
+                    provider_payment_intent_id TEXT UNIQUE,
+                    amount_pence INTEGER NOT NULL, tip_pence INTEGER NOT NULL DEFAULT 0,
+                    platform_fee_pence INTEGER NOT NULL, driver_payout_pence INTEGER NOT NULL,
+                    refunded_pence INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'requires_payment',
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                """
+            )
+            row = conn.execute("SELECT id FROM pricing_rules WHERE name = 'Launch default'").fetchone()
+            if row is None:
+                rule = dict(DEFAULT_PRICING_RULE)
+                conn.execute(
+                    """INSERT INTO pricing_rules (id, name, base_fee_pence, per_mile_pence,
+                       ooh_uplift_pct, ooh_start, ooh_end, driver_payout_pct, min_fare_pence,
+                       cancellation_fee_pence, waiting_fee_per_10min_pence, is_active,
+                       effective_from, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (_new_id(), rule["name"], rule["base_fee_pence"],
+                     json.dumps(rule["per_mile_pence"]), rule["ooh_uplift_pct"],
+                     rule["ooh_start"], rule["ooh_end"], rule["driver_payout_pct"],
+                     rule["min_fare_pence"], rule["cancellation_fee_pence"],
+                     rule["waiting_fee_per_10min_pence"], 1, _now_iso(), _now_iso()),
+                )
+            row = conn.execute("SELECT id FROM service_areas WHERE name = 'Slough & Berkshire'").fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO service_areas (id, name, centre_lat, centre_lng, radius_km, is_active, created_at) VALUES (?,?,?,?,?,1,?)",
+                    (_new_id(), "Slough & Berkshire", 51.5105, -0.595, 30, _now_iso()),
+                )
+
+    # -- helpers -----------------------------------------------------------
+    @staticmethod
+    def _dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        return dict(row) if row is not None else None
+
+    def _one(self, sql: str, params: tuple = ()) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            return self._dict(conn.execute(sql, params).fetchone())
+
+    def _all(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def _insert(self, table: str, row: dict[str, Any]) -> dict[str, Any]:
+        cols = ", ".join(row.keys())
+        marks = ", ".join("?" for _ in row)
+        with self._connect() as conn:
+            conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
+        return row
+
+    def _update(self, table: str, key_col: str, key: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self._one(f"SELECT * FROM {table} WHERE {key_col} = ?", (key,))
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE {table} SET {assignments} WHERE {key_col} = ?",
+                (*fields.values(), key),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self._one(f"SELECT * FROM {table} WHERE {key_col} = ?", (key,))
+
+    # -- pricing -----------------------------------------------------------
+    def get_active_pricing_rule(self) -> dict[str, Any]:
+        row = self._one(
+            "SELECT * FROM pricing_rules WHERE is_active = 1 ORDER BY effective_from DESC LIMIT 1"
+        )
+        if row is None:
+            return dict(DEFAULT_PRICING_RULE)
+        row["per_mile_pence"] = json.loads(row["per_mile_pence"])
+        row["is_active"] = bool(row["is_active"])
+        return row
+
+    # -- users -------------------------------------------------------------
+    def find_or_create_customer(self, name: str, phone: str, email: Optional[str]) -> dict[str, Any]:
+        existing = self._one("SELECT * FROM users WHERE phone = ? AND role = 'customer'", (phone,))
+        if existing:
+            return existing
+        return self._insert("users", {
+            "id": _new_id(), "name": name, "phone": phone, "role": "customer",
+            "email": email, "created_at": _now_iso(),
+        })
+
+    def get_user(self, user_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM users WHERE id = ?", (user_id,))
+
+    # -- service areas -----------------------------------------------------
+    def find_service_area(self, name: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM service_areas WHERE lower(name) = lower(?)", (name,))
+
+    def list_service_areas(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM service_areas WHERE is_active = 1 ORDER BY name")
+
+    # -- drivers -----------------------------------------------------------
+    def create_driver(self, user: dict[str, Any], profile: dict[str, Any],
+                      vehicles: list[dict[str, Any]]) -> dict[str, Any]:
+        self._insert("users", user)
+        profile = dict(profile)
+        profile["licence_categories"] = json.dumps(profile.get("licence_categories") or [])
+        profile["is_online"] = 1 if profile.get("is_online") else 0
+        profile["payouts_enabled"] = 1 if profile.get("payouts_enabled") else 0
+        self._insert("driver_profiles", profile)
+        for v in vehicles:
+            v = dict(v)
+            v["has_winch"] = 1 if v.get("has_winch") else 0
+            v["low_clearance_capable"] = 1 if v.get("low_clearance_capable") else 0
+            v["is_active"] = 1
+            self._insert("driver_vehicles", v)
+        return self.get_driver(user["id"])  # type: ignore[return-value]
+
+    def get_driver(self, driver_id: str) -> Optional[dict[str, Any]]:
+        user = self.get_user(driver_id)
+        if user is None or user["role"] != "driver":
+            return None
+        profile = self._one("SELECT * FROM driver_profiles WHERE user_id = ?", (driver_id,))
+        vehicles = self._all("SELECT * FROM driver_vehicles WHERE driver_id = ?", (driver_id,))
+        return _driver_view(user, profile, vehicles)
+
+    def list_drivers(self, *, verification_status=None, is_online=None,
+                     service_area_id=None, vehicle_type=None,
+                     limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        sql = """SELECT u.id FROM users u JOIN driver_profiles p ON p.user_id = u.id
+                 WHERE u.role = 'driver'"""
+        params: list[Any] = []
+        if verification_status:
+            sql += " AND p.verification_status = ?"; params.append(verification_status)
+        if is_online is not None:
+            sql += " AND p.is_online = ?"; params.append(1 if is_online else 0)
+        if service_area_id:
+            sql += " AND p.service_area_id = ?"; params.append(service_area_id)
+        if vehicle_type:
+            sql += " AND EXISTS (SELECT 1 FROM driver_vehicles v WHERE v.driver_id = u.id AND v.vehicle_type = ? AND v.is_active = 1)"
+            params.append(vehicle_type)
+        ids = [r["id"] for r in self._all(sql + " ORDER BY u.created_at", tuple(params))]
+        total = len(ids)
+        page = ids[offset:offset + limit]
+        return [self.get_driver(i) for i in page], total  # type: ignore[misc]
+
+    def update_driver(self, driver_id: str, profile_fields: dict[str, Any],
+                      user_fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if user_fields:
+            self._update("users", "id", driver_id, user_fields)
+        if profile_fields:
+            fields = dict(profile_fields)
+            if "licence_categories" in fields:
+                fields["licence_categories"] = json.dumps(fields["licence_categories"])
+            for flag in ("is_online", "payouts_enabled"):
+                if flag in fields:
+                    fields[flag] = 1 if fields[flag] else 0
+            fields["updated_at"] = _now_iso()
+            self._update("driver_profiles", "user_id", driver_id, fields)
+        return self.get_driver(driver_id)
+
+    # -- jobs & quotes -----------------------------------------------------
+    def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        self._insert("jobs", job)
+        return self.get_job(job["id"])  # type: ignore[return-value]
+
+    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+
+    def list_jobs(self, *, status=None, driver_id=None, customer_id=None,
+                  limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        sql = "SELECT * FROM jobs WHERE 1 = 1"
+        params: list[Any] = []
+        if status:
+            sql += " AND status = ?"; params.append(status)
+        if driver_id:
+            sql += " AND driver_id = ?"; params.append(driver_id)
+        if customer_id:
+            sql += " AND customer_id = ?"; params.append(customer_id)
+        rows = self._all(sql + " ORDER BY created_at DESC", tuple(params))
+        return rows[offset:offset + limit], len(rows)
+
+    def update_job(self, job_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        fields = dict(fields)
+        fields["updated_at"] = _now_iso()
+        return self._update("jobs", "id", job_id, fields)
+
+    def create_quote(self, quote: dict[str, Any]) -> dict[str, Any]:
+        row = dict(quote)
+        row["extras"] = json.dumps(row.get("extras") or [])
+        self._insert("quotes", row)
+        return self.get_quote(row["id"])  # type: ignore[return-value]
+
+    def get_quote(self, quote_id: str) -> Optional[dict[str, Any]]:
+        row = self._one("SELECT * FROM quotes WHERE id = ?", (quote_id,))
+        if row is not None:
+            row["extras"] = json.loads(row["extras"] or "[]")
+        return row
+
+    def update_quote_status(self, quote_id: str, status: str) -> Optional[dict[str, Any]]:
+        self._update("quotes", "id", quote_id, {"status": status})
+        return self.get_quote(quote_id)
+
+    def add_event(self, event: dict[str, Any]) -> None:
+        row = dict(event)
+        row["metadata"] = json.dumps(row.get("metadata") or {})
+        self._insert("job_events", row)
+
+    def list_events(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM job_events WHERE job_id = ? ORDER BY created_at", (job_id,))
+        for r in rows:
+            r["metadata"] = json.loads(r["metadata"] or "{}")
+        return rows
+
+    # -- payments ----------------------------------------------------------
+    def create_payment(self, payment: dict[str, Any]) -> dict[str, Any]:
+        self._insert("payments", payment)
+        return self._one("SELECT * FROM payments WHERE id = ?", (payment["id"],))  # type: ignore[return-value]
+
+    def list_payments(self, job_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM payments WHERE job_id = ? ORDER BY created_at", (job_id,))
+
+    def all_payments(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM payments")
+
+    def all_jobs(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM jobs")
+
+    def count_drivers(self, *, verification_status=None, is_online=None) -> int:
+        _, total = self.list_drivers(verification_status=verification_status, is_online=is_online, limit=0)
+        return total
+
+
+def _driver_view(user: dict[str, Any], profile: Optional[dict[str, Any]],
+                 vehicles: list[dict[str, Any]]) -> dict[str, Any]:
+    p = dict(profile or {})
+    cats = p.get("licence_categories") or []
+    if isinstance(cats, str):
+        cats = json.loads(cats)
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "phone": user["phone"],
+        "email": user.get("email"),
+        "role": "driver",
+        "is_active": bool(user.get("is_active", True)),
+        "rating_avg": user.get("rating_avg"),
+        "jobs_completed": user.get("jobs_completed", 0),
+        "licence_categories": cats,
+        "licence_expiry": p.get("licence_expiry"),
+        "verification_status": p.get("verification_status", "pending"),
+        "service_area_id": p.get("service_area_id"),
+        "base_lat": p.get("base_lat"),
+        "base_lng": p.get("base_lng"),
+        "service_radius_km": p.get("service_radius_km", 25),
+        "is_online": bool(p.get("is_online", False)),
+        "current_lat": p.get("current_lat"),
+        "current_lng": p.get("current_lng"),
+        "location_updated_at": p.get("location_updated_at"),
+        "payouts_enabled": bool(p.get("payouts_enabled", False)),
+        "vehicles": [
+            {**v,
+             "has_winch": bool(v.get("has_winch")),
+             "low_clearance_capable": bool(v.get("low_clearance_capable")),
+             "is_active": bool(v.get("is_active", True))}
+            for v in vehicles
+        ],
+        "created_at": user.get("created_at"),
+    }
+
+
+# --------------------------------------------------------------------------
+# Supabase store
+# --------------------------------------------------------------------------
+
+class SupabaseStore:
+    persistence = "supabase"
+
+    def __init__(self, url: str, key: str) -> None:
+        from supabase import create_client  # imported lazily
+
+        self.client = create_client(url, key)
+
+    def _rows(self, table: str, **filters: Any) -> list[dict[str, Any]]:
+        query = self.client.table(table).select("*")
+        for col, val in filters.items():
+            query = query.eq(col, val)
+        res = query.execute()
+        return list(res.data or [])
+
+    def _row(self, table: str, **filters: Any) -> Optional[dict[str, Any]]:
+        rows = self._rows(table, **filters)
+        return rows[0] if rows else None
+
+    def _insert(self, table: str, row: dict[str, Any]) -> dict[str, Any]:
+        res = self.client.table(table).insert(row).execute()
+        return res.data[0] if res.data else row
+
+    def _update(self, table: str, key_col: str, key: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self._row(table, **{key_col: key})
+        res = self.client.table(table).update(fields).eq(key_col, key).execute()
+        if not res.data:
+            return None
+        return self._row(table, **{key_col: key})
+
+    # -- pricing -----------------------------------------------------------
+    def get_active_pricing_rule(self) -> dict[str, Any]:
+        res = (
+            self.client.table("pricing_rules").select("*")
+            .eq("is_active", True).order("effective_from", desc=True).limit(1).execute()
+        )
+        if res.data:
+            return res.data[0]
+        return dict(DEFAULT_PRICING_RULE)
+
+    # -- users -------------------------------------------------------------
+    def find_or_create_customer(self, name: str, phone: str, email: Optional[str]) -> dict[str, Any]:
+        existing = self._row("users", phone=phone, role="customer")
+        if existing:
+            return existing
+        return self._insert("users", {
+            "id": _new_id(), "name": name, "phone": phone, "role": "customer", "email": email,
+        })
+
+    def get_user(self, user_id: str) -> Optional[dict[str, Any]]:
+        return self._row("users", id=user_id)
+
+    # -- service areas -----------------------------------------------------
+    def find_service_area(self, name: str) -> Optional[dict[str, Any]]:
+        res = self.client.table("service_areas").select("*").ilike("name", name).limit(1).execute()
+        return res.data[0] if res.data else None
+
+    def list_service_areas(self) -> list[dict[str, Any]]:
+        return self._rows("service_areas", is_active=True)
+
+    # -- drivers -----------------------------------------------------------
+    def create_driver(self, user: dict[str, Any], profile: dict[str, Any],
+                      vehicles: list[dict[str, Any]]) -> dict[str, Any]:
+        self._insert("users", user)
+        self._insert("driver_profiles", profile)
+        for v in vehicles:
+            self._insert("driver_vehicles", v)
+        return self.get_driver(user["id"])  # type: ignore[return-value]
+
+    def get_driver(self, driver_id: str) -> Optional[dict[str, Any]]:
+        user = self.get_user(driver_id)
+        if user is None or user["role"] != "driver":
+            return None
+        profile = self._row("driver_profiles", user_id=driver_id)
+        vehicles = self._rows("driver_vehicles", driver_id=driver_id)
+        return _driver_view(user, profile, vehicles)
+
+    def list_drivers(self, *, verification_status=None, is_online=None,
+                     service_area_id=None, vehicle_type=None,
+                     limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        profiles = self._rows("driver_profiles")
+        users = {u["id"]: u for u in self._rows("users", role="driver")}
+        vehicles_by_driver: dict[str, list[dict[str, Any]]] = {}
+        for v in self._rows("driver_vehicles"):
+            vehicles_by_driver.setdefault(v["driver_id"], []).append(v)
+        out = []
+        for p in profiles:
+            user = users.get(p["user_id"])
+            if user is None:
+                continue
+            if verification_status and p.get("verification_status") != verification_status:
+                continue
+            if is_online is not None and bool(p.get("is_online")) != is_online:
+                continue
+            if service_area_id and p.get("service_area_id") != service_area_id:
+                continue
+            vehicles = vehicles_by_driver.get(p["user_id"], [])
+            if vehicle_type and not any(
+                v.get("vehicle_type") == vehicle_type and v.get("is_active") for v in vehicles
+            ):
+                continue
+            out.append(_driver_view(user, p, vehicles))
+        out.sort(key=lambda d: d.get("created_at") or "")
+        return out[offset:offset + limit], len(out)
+
+    def update_driver(self, driver_id: str, profile_fields: dict[str, Any],
+                      user_fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if user_fields:
+            self._update("users", "id", driver_id, user_fields)
+        if profile_fields:
+            self._update("driver_profiles", "user_id", driver_id, profile_fields)
+        return self.get_driver(driver_id)
+
+    # -- jobs & quotes -----------------------------------------------------
+    def create_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        row = {k: v for k, v in job.items() if v is not None or k in ("driver_id", "quote_id")}
+        self._insert("jobs", row)
+        return self.get_job(job["id"])  # type: ignore[return-value]
+
+    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        return self._row("jobs", id=job_id)
+
+    def list_jobs(self, *, status=None, driver_id=None, customer_id=None,
+                  limit=100, offset=0) -> tuple[list[dict[str, Any]], int]:
+        query = self.client.table("jobs").select("*", count="exact")
+        if status:
+            query = query.eq("status", status)
+        if driver_id:
+            query = query.eq("driver_id", driver_id)
+        if customer_id:
+            query = query.eq("customer_id", customer_id)
+        res = query.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        return list(res.data or []), int(res.count or 0)
+
+    def update_job(self, job_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return self._update("jobs", "id", job_id, fields)
+
+    def create_quote(self, quote: dict[str, Any]) -> dict[str, Any]:
+        self._insert("quotes", quote)
+        return self.get_quote(quote["id"])  # type: ignore[return-value]
+
+    def get_quote(self, quote_id: str) -> Optional[dict[str, Any]]:
+        return self._row("quotes", id=quote_id)
+
+    def update_quote_status(self, quote_id: str, status: str) -> Optional[dict[str, Any]]:
+        return self._update("quotes", "id", quote_id, {"status": status})
+
+    def add_event(self, event: dict[str, Any]) -> None:
+        try:
+            self._insert("job_events", event)
+        except Exception:  # timeline is best-effort, never fail the job write
+            logger.exception("job_events insert failed for job %s", event.get("job_id"))
+
+    def list_events(self, job_id: str) -> list[dict[str, Any]]:
+        res = (
+            self.client.table("job_events").select("*").eq("job_id", job_id)
+            .order("created_at").execute()
+        )
+        return list(res.data or [])
+
+    # -- payments ----------------------------------------------------------
+    def create_payment(self, payment: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("payments", payment)
+
+    def list_payments(self, job_id: str) -> list[dict[str, Any]]:
+        res = (
+            self.client.table("payments").select("*").eq("job_id", job_id)
+            .order("created_at").execute()
+        )
+        return list(res.data or [])
+
+    def all_payments(self) -> list[dict[str, Any]]:
+        return self._rows("payments")
+
+    def all_jobs(self) -> list[dict[str, Any]]:
+        return self._rows("jobs")
+
+    def count_drivers(self, *, verification_status=None, is_online=None) -> int:
+        _, total = self.list_drivers(verification_status=verification_status, is_online=is_online, limit=0)
+        return total
+
+
+def build_store(db_path: Optional[str] = None) -> Any:
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_KEY")
+    if url and key:
+        logger.info("Using Supabase persistence")
+        return SupabaseStore(url, key)
+    logger.info("Using SQLite persistence")
+    return SQLiteStore(db_path or os.environ.get("RESCUENOW_DB_PATH", DEFAULT_DB_PATH))
+
+
+# --------------------------------------------------------------------------
+# Request models
+# --------------------------------------------------------------------------
+
+class ExtraIn(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    amount_pence: int = Field(ge=0, le=1_000_000)
+
+
+class CustomerIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=5, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=200)
+
+
+class QuoteIn(BaseModel):
+    vehicle_class: str = "car"
+    distance_miles: Optional[float] = Field(default=None, ge=0, le=2000)
+    pickup_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    pickup_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    dropoff_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    dropoff_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    pickup_location: Optional[str] = Field(default=None, max_length=300)
+    dropoff_location: Optional[str] = Field(default=None, max_length=300)
+    pickup_postcode: Optional[str] = Field(default=None, max_length=12)
+    dropoff_postcode: Optional[str] = Field(default=None, max_length=12)
+    scheduled_at: Optional[datetime] = None
+    out_of_hours: Optional[bool] = None
+    extras: list[ExtraIn] = Field(default_factory=list)
+    customer: Optional[CustomerIn] = None
+
+
+class JobIn(BaseModel):
+    quote_id: Optional[str] = None
+    job_id: Optional[str] = None  # confirm an existing quoted job
+    customer: Optional[CustomerIn] = None
+    customer_id: Optional[str] = None
+    vehicle_class: str = "car"
+    vehicle_registration: Optional[str] = Field(default=None, max_length=20)
+    job_type: str = "breakdown"
+    pickup_location: Optional[str] = Field(default=None, max_length=300)
+    dropoff_location: Optional[str] = Field(default=None, max_length=300)
+    pickup_postcode: Optional[str] = Field(default=None, max_length=12)
+    dropoff_postcode: Optional[str] = Field(default=None, max_length=12)
+    pickup_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    pickup_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    dropoff_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    dropoff_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    distance_miles: Optional[float] = Field(default=None, ge=0, le=2000)
+    scheduled_at: Optional[datetime] = None
+    out_of_hours: Optional[bool] = None
+    extras: list[ExtraIn] = Field(default_factory=list)
+    issue_description: Optional[str] = Field(default=None, max_length=2000)
+    access_notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class JobPatch(BaseModel):
+    status: Optional[str] = None
+    driver_id: Optional[str] = None
+    cancellation_reason: Optional[str] = Field(default=None, max_length=500)
+    cancelled_by: Optional[str] = None
+    customer_notes: Optional[str] = Field(default=None, max_length=2000)
+    access_notes: Optional[str] = Field(default=None, max_length=1000)
+    scheduled_at: Optional[datetime] = None
+
+
+class DriverVehicleIn(BaseModel):
+    vehicle_type: str
+    registration: str = Field(min_length=2, max_length=20)
+    make: Optional[str] = Field(default=None, max_length=60)
+    model: Optional[str] = Field(default=None, max_length=60)
+    max_payload_kg: Optional[int] = Field(default=None, gt=0, le=50000)
+    max_length_m: Optional[float] = Field(default=None, gt=0, le=30)
+    has_winch: bool = False
+    low_clearance_capable: bool = False
+    mot_expiry: Optional[str] = None
+    insurance_expiry: Optional[str] = None
+
+
+class DriverIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=5, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=200)
+    licence_categories: list[str] = Field(default_factory=list)
+    licence_expiry: Optional[str] = None
+    service_area: Optional[str] = Field(default=None, max_length=120)  # area name
+    service_area_id: Optional[str] = None
+    base_postcode: Optional[str] = Field(default=None, max_length=12)  # accepted, not stored (no column)
+    base_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    base_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    service_radius_km: int = Field(default=25, gt=0, le=500)
+    is_online: bool = False
+    vehicles: list[DriverVehicleIn] = Field(default_factory=list)
+
+
+class DriverPatch(BaseModel):
+    is_online: Optional[bool] = None
+    verification_status: Optional[str] = None
+    service_radius_km: Optional[int] = Field(default=None, gt=0, le=500)
+    service_area_id: Optional[str] = None
+    base_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    base_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    current_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    current_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    payouts_enabled: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+class PaymentIn(BaseModel):
+    amount_pence: int = Field(gt=0, le=10_000_000)
+    method: str = Field(default="manual", max_length=40)  # stored as provider
+    status: str = "captured"
+    tip_pence: int = Field(default=0, ge=0, le=1_000_000)
+    provider_payment_intent_id: Optional[str] = Field(default=None, max_length=200)
+    refunded_pence: int = Field(default=0, ge=0, le=10_000_000)
+
+
+# --------------------------------------------------------------------------
+# App factory
+# --------------------------------------------------------------------------
+
+def create_app(store: Any = None) -> FastAPI:
+    app = FastAPI(title="Rescue Now API", version="1.0.0")
+    store = store or build_store()
+    api_key = os.environ.get("RESCUENOW_API_KEY")
+
+    origins = [o.strip() for o in os.environ.get("RESCUENOW_CORS_ORIGINS", "*").split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next: Any) -> Any:
+        request_id = request.headers.get("X-Request-ID") or _new_id()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception) -> Any:
+        logger.exception("unhandled error on %s", request.url.path)
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(status_code=500, content={"detail": "internal server error", "path": request.url.path})
+
+    def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+        if api_key and x_api_key != api_key:
+            raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+    # -- helpers -----------------------------------------------------------
+    def resolve_distance(body: Any) -> tuple[Decimal, str]:
+        if body.distance_miles is not None:
+            return Decimal(str(body.distance_miles)), "provided"
+        coords = (body.pickup_lat, body.pickup_lng, body.dropoff_lat, body.dropoff_lng)
+        if all(c is not None for c in coords):
+            straight = haversine_miles(*coords)  # type: ignore[arg-type]
+            return (straight * ROAD_FACTOR).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "estimated_from_coordinates"
+        raise HTTPException(
+            status_code=422,
+            detail="provide distance_miles, or pickup/dropoff lat+lng to estimate it",
+        )
+
+    def resolve_ooh(body: Any, rule: dict[str, Any]) -> bool:
+        if body.out_of_hours is not None:
+            return bool(body.out_of_hours)
+        when = body.scheduled_at or datetime.now(timezone.utc)
+        return is_out_of_hours(when, rule)
+
+    def location_text(body: Any, kind: str) -> str:
+        text = getattr(body, f"{kind}_location") or getattr(body, f"{kind}_postcode")
+        lat, lng = getattr(body, f"{kind}_lat"), getattr(body, f"{kind}_lng")
+        if not text and lat is not None and lng is not None:
+            text = f"{lat},{lng}"
+        if not text:
+            raise HTTPException(status_code=422, detail=f"{kind}_location (or postcode/coords) is required to store a job")
+        return text
+
+    def price(body: Any) -> tuple[dict[str, Any], dict[str, Any], str]:
+        if body.vehicle_class not in VEHICLE_CLASSES:
+            raise HTTPException(status_code=422, detail=f"vehicle_class must be one of {VEHICLE_CLASSES}")
+        rule = store.get_active_pricing_rule()
+        distance, source = resolve_distance(body)
+        ooh = resolve_ooh(body, rule)
+        extras = [e.model_dump() for e in body.extras]
+        breakdown = compute_quote(rule, body.vehicle_class, distance, ooh, extras)
+        return rule, breakdown, source
+
+    def store_job_and_quote(body: Any, customer: dict[str, Any], rule: dict[str, Any],
+                            breakdown: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        now = _now_iso()
+        job = {
+            "id": _new_id(),
+            "customer_id": customer["id"],
+            "driver_id": None,
+            "pickup_location": location_text(body, "pickup"),
+            "dropoff_location": location_text(body, "dropoff"),
+            "status": "quoted",
+            "vehicle_id": None,
+            "organisation_id": None,
+            "job_type": getattr(body, "job_type", "breakdown"),
+            "pickup_lat": body.pickup_lat, "pickup_lng": body.pickup_lng,
+            "dropoff_lat": body.dropoff_lat, "dropoff_lng": body.dropoff_lng,
+            "pickup_postcode": body.pickup_postcode, "dropoff_postcode": body.dropoff_postcode,
+            "distance_miles": breakdown["distance_miles"],
+            "scheduled_at": body.scheduled_at.isoformat() if body.scheduled_at else None,
+            "customer_notes": getattr(body, "issue_description", None),
+            "access_notes": getattr(body, "access_notes", None),
+            "booked_for_name": customer["name"], "booked_for_phone": customer["phone"],
+            "quote_id": None, "created_at": now, "updated_at": now,
+        }
+        job = store.create_job(job)
+        quote = {
+            "id": _new_id(), "job_id": job["id"], "pricing_rule_id": rule.get("id"),
+            "vehicle_class": breakdown["vehicle_class"],
+            "distance_miles": breakdown["distance_miles"],
+            "base_fee_pence": breakdown["base_fee_pence"],
+            "mileage_pence": breakdown["mileage_pence"],
+            "uplift_pence": breakdown["uplift_pence"],
+            "extras_pence": breakdown["extras_pence"],
+            "extras": breakdown["extras"],
+            "total_pence": breakdown["total_pence"],
+            "driver_payout_pence": breakdown["driver_payout_pence"],
+            "platform_fee_pence": breakdown["platform_fee_pence"],
+            "status": "draft", "expires_at": None, "created_at": now,
+        }
+        quote = store.create_quote(quote)
+        job = store.update_job(job["id"], {"quote_id": quote["id"]}) or job
+        store.add_event({
+            "id": _new_id(), "job_id": job["id"], "actor_id": None,
+            "event_type": "status_change", "from_status": None, "to_status": "quoted",
+            "lat": None, "lng": None, "metadata": {"quote_id": quote["id"]},
+            "created_at": now,
+        })
+        return job, quote
+
+    def job_view(job: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
+        out = dict(job)
+        if job.get("quote_id"):
+            quote = store.get_quote(job["quote_id"])
+            if quote:
+                out["quote"] = quote_view(quote)
+        if full:
+            out["payments"] = [payment_view(p) for p in store.list_payments(job["id"])]
+            out["events"] = store.list_events(job["id"])
+        return out
+
+    def payment_view(p: dict[str, Any]) -> dict[str, Any]:
+        out = dict(p)
+        for field in ("amount_pence", "platform_fee_pence", "driver_payout_pence", "tip_pence"):
+            if out.get(field) is not None:
+                out[field.replace("_pence", "_gbp")] = gbp(int(out[field]))
+        return out
+
+    # -- health & pricing ----------------------------------------------------
+    @app.get("/", tags=["health"])
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "rescuenow",
+            "version": "1.0.0",
+            "auth": "enabled" if api_key else "dev-mode (no API key set)",
+            "persistence": store.persistence,
+            "features": ["quotes", "jobs", "drivers", "payments", "stats"],
+        }
+
+    @app.get("/pricing", tags=["pricing"], dependencies=[Depends(require_api_key)])
+    def get_pricing() -> dict[str, Any]:
+        rule = store.get_active_pricing_rule()
+        return {
+            "rule": rule,
+            "included_miles": float(INCLUDED_MILES),
+            "tier_break_miles": float(TIER_BREAK_MILES),
+            "long_rate_pence": LONG_RATE_PENCE,
+            "base_fee_gbp": gbp(int(rule["base_fee_pence"])),
+            "min_fare_gbp": gbp(int(rule["min_fare_pence"])),
+            "cancellation_fee_gbp": gbp(int(rule["cancellation_fee_pence"])),
+        }
+
+    # -- quotes --------------------------------------------------------------
+    @app.post("/quotes", tags=["quotes"], dependencies=[Depends(require_api_key)])
+    def create_quote(body: QuoteIn) -> dict[str, Any]:
+        rule, breakdown, source = price(body)
+        result: dict[str, Any] = {
+            "quote": quote_view(breakdown),
+            "distance_source": source,
+            "pricing_rule": rule.get("name"),
+            "stored": False,
+        }
+        if body.customer is not None:
+            customer = store.find_or_create_customer(body.customer.name, body.customer.phone, body.customer.email)
+            job, quote = store_job_and_quote(body, customer, rule, breakdown)
+            result.update({
+                "stored": True,
+                "job_id": job["id"],
+                "quote_id": quote["id"],
+                "job_status": job["status"],
+                "customer_id": customer["id"],
+                "quote": quote_view({**breakdown, **quote}),
+            })
+        return result
+
+    # -- jobs ------------------------------------------------------------------
+    @app.post("/jobs", tags=["jobs"], status_code=201, dependencies=[Depends(require_api_key)])
+    def create_job(body: JobIn) -> dict[str, Any]:
+        if body.job_type not in JOB_TYPES:
+            raise HTTPException(status_code=422, detail=f"job_type must be one of {JOB_TYPES}")
+        # Confirm an existing quoted job.
+        target_id = body.job_id
+        if body.quote_id and not target_id:
+            quote = store.get_quote(body.quote_id)
+            if quote is None:
+                raise HTTPException(status_code=404, detail="quote not found")
+            target_id = quote["job_id"]
+        if target_id:
+            job = store.get_job(target_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="job not found")
+            if job["status"] != "quoted":
+                raise HTTPException(status_code=409, detail=f"job is {job['status']}, only a quoted job can be confirmed")
+            updates: dict[str, Any] = {"status": "requested"}
+            if body.issue_description:
+                updates["customer_notes"] = body.issue_description
+            if body.access_notes:
+                updates["access_notes"] = body.access_notes
+            if body.scheduled_at:
+                updates["scheduled_at"] = body.scheduled_at.isoformat()
+            job = store.update_job(job["id"], updates) or job
+            if job.get("quote_id"):
+                store.update_quote_status(job["quote_id"], "accepted")
+            store.add_event({
+                "id": _new_id(), "job_id": job["id"], "actor_id": None,
+                "event_type": "status_change", "from_status": "quoted", "to_status": "requested",
+                "lat": None, "lng": None, "metadata": {}, "created_at": _now_iso(),
+            })
+            return job_view(job, full=True)
+        # Fresh job: price it, store it, confirm it in one call.
+        if body.customer is not None:
+            customer = store.find_or_create_customer(body.customer.name, body.customer.phone, body.customer.email)
+        elif body.customer_id:
+            customer = store.get_user(body.customer_id)
+            if customer is None:
+                raise HTTPException(status_code=404, detail="customer not found")
+        else:
+            raise HTTPException(status_code=422, detail="customer details or customer_id are required to create a job")
+        rule, breakdown, _source = price(body)
+        job, _quote = store_job_and_quote(body, customer, rule, breakdown)
+        job = store.update_job(job["id"], {"status": "requested"}) or job
+        store.update_quote_status(_quote["id"], "accepted")
+        store.add_event({
+            "id": _new_id(), "job_id": job["id"], "actor_id": None,
+            "event_type": "status_change", "from_status": "quoted", "to_status": "requested",
+            "lat": None, "lng": None, "metadata": {}, "created_at": _now_iso(),
+        })
+        return job_view(job, full=True)
+
+    @app.get("/jobs", tags=["jobs"], dependencies=[Depends(require_api_key)])
+    def list_jobs(
+        status: Optional[str] = Query(default=None),
+        driver_id: Optional[str] = Query(default=None),
+        customer_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        if status is not None and status not in JOB_STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of {JOB_STATUSES}")
+        jobs, total = store.list_jobs(status=status, driver_id=driver_id,
+                                      customer_id=customer_id, limit=limit, offset=offset)
+        return {
+            "items": [job_view(j) for j in jobs], "total": total,
+            "limit": limit, "offset": offset,
+            "has_more": offset + len(jobs) < total,
+            "next_offset": offset + len(jobs) if offset + len(jobs) < total else None,
+        }
+
+    @app.get("/jobs/{job_id}", tags=["jobs"], dependencies=[Depends(require_api_key)])
+    def get_job(job_id: str) -> dict[str, Any]:
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return job_view(job, full=True)
+
+    @app.patch("/jobs/{job_id}", tags=["jobs"], dependencies=[Depends(require_api_key)])
+    def patch_job(job_id: str, body: JobPatch) -> dict[str, Any]:
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise HTTPException(status_code=422, detail="no fields to update")
+        updates: dict[str, Any] = {}
+        cancellation_fee = 0
+        new_status = fields.get("status")
+        if new_status is not None:
+            if new_status not in JOB_STATUSES:
+                raise HTTPException(status_code=422, detail=f"status must be one of {JOB_STATUSES}")
+            current = job["status"]
+            allowed = set(TRANSITIONS.get(current, ()))
+            if current not in TERMINAL_STATUSES:
+                allowed.add("cancelled")
+            if new_status == current:
+                pass  # idempotent no-op
+            elif new_status not in allowed:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"invalid transition {current} -> {new_status}; allowed: {sorted(allowed)}",
+                )
+            else:
+                updates["status"] = new_status
+                now = _now_iso()
+                if new_status == "assigned":
+                    updates["assigned_at"] = now
+                elif new_status == "arrived_pickup":
+                    updates["arrived_at"] = now
+                elif new_status == "loaded":
+                    updates["loaded_at"] = now
+                elif new_status == "delivered":
+                    updates["delivered_at"] = now
+                elif new_status == "cancelled":
+                    updates["cancelled_at"] = now
+                    if current in FEE_FROM_STATUSES:
+                        cancellation_fee = int(store.get_active_pricing_rule()["cancellation_fee_pence"])
+        if fields.get("driver_id") is not None:
+            driver = store.get_driver(fields["driver_id"])
+            if driver is None:
+                raise HTTPException(status_code=404, detail="driver not found")
+            updates["driver_id"] = fields["driver_id"]
+            if (new_status or job["status"]) == "assigned" and not job.get("assigned_at"):
+                updates["assigned_at"] = _now_iso()
+        if new_status == "assigned" and not (updates.get("driver_id") or job.get("driver_id")):
+            raise HTTPException(status_code=422, detail="driver_id is required when assigning a job")
+        for key in ("cancellation_reason", "cancelled_by", "customer_notes", "access_notes"):
+            if fields.get(key) is not None:
+                updates[key] = fields[key]
+        if fields.get("scheduled_at") is not None:
+            updates["scheduled_at"] = fields["scheduled_at"].isoformat()
+        updated = store.update_job(job_id, updates) or job
+        if updates.get("status"):
+            store.add_event({
+                "id": _new_id(), "job_id": job_id, "actor_id": fields.get("cancelled_by"),
+                "event_type": "status_change", "from_status": job["status"],
+                "to_status": updates["status"], "lat": None, "lng": None,
+                "metadata": {"cancellation_fee_pence": cancellation_fee} if cancellation_fee else {},
+                "created_at": _now_iso(),
+            })
+        view = job_view(updated, full=True)
+        view["cancellation_fee_pence"] = cancellation_fee
+        view["cancellation_fee_gbp"] = gbp(cancellation_fee)
+        return view
+
+    # -- payments (record-only) ------------------------------------------------
+    @app.post("/jobs/{job_id}/payment", tags=["payments"], status_code=201,
+              dependencies=[Depends(require_api_key)])
+    def record_payment(job_id: str, body: PaymentIn) -> dict[str, Any]:
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        if body.status not in PAYMENT_STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of {PAYMENT_STATUSES}")
+        rule = store.get_active_pricing_rule()
+        payout_pct = Decimal(str(rule["driver_payout_pct"]))
+        quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+        if quote and int(quote["total_pence"]) > 0:
+            payout_pct = Decimal(int(quote["driver_payout_pence"])) * 100 / Decimal(int(quote["total_pence"]))
+        payout = _pence(Decimal(body.amount_pence) * payout_pct / 100)
+        payment = {
+            "id": _new_id(), "job_id": job_id, "customer_id": job["customer_id"],
+            "provider": body.method, "provider_payment_intent_id": body.provider_payment_intent_id,
+            "amount_pence": body.amount_pence, "tip_pence": body.tip_pence,
+            "platform_fee_pence": body.amount_pence - payout,
+            "driver_payout_pence": payout, "refunded_pence": body.refunded_pence,
+            "status": body.status, "created_at": _now_iso(), "updated_at": _now_iso(),
+        }
+        stored = store.create_payment(payment)
+        store.add_event({
+            "id": _new_id(), "job_id": job_id, "actor_id": None,
+            "event_type": "payment", "from_status": None, "to_status": None,
+            "lat": None, "lng": None,
+            "metadata": {"payment_id": stored["id"], "amount_pence": body.amount_pence, "status": body.status},
+            "created_at": _now_iso(),
+        })
+        return payment_view(stored)
+
+    # -- drivers -----------------------------------------------------------------
+    @app.post("/drivers", tags=["drivers"], status_code=201, dependencies=[Depends(require_api_key)])
+    def create_driver(body: DriverIn) -> dict[str, Any]:
+        for v in body.vehicles:
+            if v.vehicle_type not in DRIVER_VEHICLE_TYPES:
+                raise HTTPException(status_code=422, detail=f"vehicle_type must be one of {DRIVER_VEHICLE_TYPES}")
+        area_id = body.service_area_id
+        if area_id is None and body.service_area:
+            area = store.find_service_area(body.service_area)
+            if area is None:
+                raise HTTPException(status_code=422, detail=f"unknown service area: {body.service_area}")
+            area_id = area["id"]
+        now = _now_iso()
+        user = {
+            "id": _new_id(), "name": body.name, "phone": body.phone,
+            "role": "driver", "email": body.email, "created_at": now,
+        }
+        profile = {
+            "user_id": user["id"], "licence_categories": body.licence_categories,
+            "licence_expiry": body.licence_expiry, "verification_status": "pending",
+            "service_area_id": area_id, "base_lat": body.base_lat, "base_lng": body.base_lng,
+            "service_radius_km": body.service_radius_km, "is_online": body.is_online,
+            "payouts_enabled": False, "created_at": now, "updated_at": now,
+        }
+        vehicles = []
+        for v in body.vehicles:
+            vehicles.append({
+                "id": _new_id(), "driver_id": user["id"], "vehicle_type": v.vehicle_type,
+                "make": v.make, "model": v.model, "registration": v.registration.upper(),
+                "max_payload_kg": v.max_payload_kg, "max_length_m": v.max_length_m,
+                "has_winch": v.has_winch, "low_clearance_capable": v.low_clearance_capable,
+                "mot_expiry": v.mot_expiry, "insurance_expiry": v.insurance_expiry,
+                "is_active": True, "created_at": now, "updated_at": now,
+            })
+        try:
+            return store.create_driver(user, profile, vehicles)
+        except Exception as exc:
+            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                raise HTTPException(status_code=409, detail="a vehicle registration is already registered")
+            raise
+
+    @app.get("/drivers", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def list_drivers(
+        verification_status: Optional[str] = Query(default=None),
+        is_online: Optional[bool] = Query(default=None),
+        service_area_id: Optional[str] = Query(default=None),
+        vehicle_type: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        if verification_status is not None and verification_status not in VERIFICATION_STATUSES:
+            raise HTTPException(status_code=422, detail=f"verification_status must be one of {VERIFICATION_STATUSES}")
+        if vehicle_type is not None and vehicle_type not in DRIVER_VEHICLE_TYPES:
+            raise HTTPException(status_code=422, detail=f"vehicle_type must be one of {DRIVER_VEHICLE_TYPES}")
+        drivers, total = store.list_drivers(
+            verification_status=verification_status, is_online=is_online,
+            service_area_id=service_area_id, vehicle_type=vehicle_type,
+            limit=limit, offset=offset,
+        )
+        return {
+            "items": drivers, "total": total, "limit": limit, "offset": offset,
+            "has_more": offset + len(drivers) < total,
+            "next_offset": offset + len(drivers) if offset + len(drivers) < total else None,
+        }
+
+    @app.get("/drivers/{driver_id}", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def get_driver(driver_id: str) -> dict[str, Any]:
+        driver = store.get_driver(driver_id)
+        if driver is None:
+            raise HTTPException(status_code=404, detail="driver not found")
+        return driver
+
+    @app.patch("/drivers/{driver_id}", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def patch_driver(driver_id: str, body: DriverPatch) -> dict[str, Any]:
+        if store.get_driver(driver_id) is None:
+            raise HTTPException(status_code=404, detail="driver not found")
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise HTTPException(status_code=422, detail="no fields to update")
+        if fields.get("verification_status") is not None and fields["verification_status"] not in VERIFICATION_STATUSES:
+            raise HTTPException(status_code=422, detail=f"verification_status must be one of {VERIFICATION_STATUSES}")
+        profile_fields = {k: v for k, v in fields.items() if k != "is_active"}
+        user_fields = {}
+        if "is_active" in fields:
+            user_fields["is_active"] = fields["is_active"]
+        if fields.get("current_lat") is not None or fields.get("current_lng") is not None:
+            profile_fields["location_updated_at"] = _now_iso()
+        return store.update_driver(driver_id, profile_fields, user_fields)
+
+    # -- stats ---------------------------------------------------------------------
+    @app.get("/stats", tags=["stats"], dependencies=[Depends(require_api_key)])
+    def stats() -> dict[str, Any]:
+        jobs = store.all_jobs()
+        by_status: dict[str, int] = {s: 0 for s in JOB_STATUSES}
+        for j in jobs:
+            by_status[j["status"]] = by_status.get(j["status"], 0) + 1
+        payments = store.all_payments()
+        captured = [p for p in payments if p["status"] in ("captured", "partially_refunded")]
+        gross = sum(int(p["amount_pence"]) - int(p.get("refunded_pence") or 0) for p in captured)
+        payout_total = sum(int(p["driver_payout_pence"]) for p in captured)
+        platform_total = sum(int(p["platform_fee_pence"]) for p in captured)
+        completed = by_status.get("completed", 0)
+        return {
+            "jobs_total": len(jobs),
+            "jobs_by_status": by_status,
+            "jobs_completed": completed,
+            "jobs_cancelled": by_status.get("cancelled", 0),
+            "drivers_total": store.count_drivers(),
+            "drivers_approved": store.count_drivers(verification_status="approved"),
+            "drivers_online": store.count_drivers(is_online=True),
+            "payments_captured": len(captured),
+            "gross_revenue_pence": gross,
+            "gross_revenue_gbp": gbp(gross),
+            "driver_payouts_pence": payout_total,
+            "driver_payouts_gbp": gbp(payout_total),
+            "platform_fees_pence": platform_total,
+            "platform_fees_gbp": gbp(platform_total),
+            "average_completed_job_gbp": gbp(gross // completed) if completed else None,
+        }
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
