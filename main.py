@@ -1118,6 +1118,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
     <div><b>Fixed</b><span>price agreed before we dispatch — no surprises</span></div>
   </div>
   <div class="assure"><b>Honest description, honest price.</b> Your price is based on the vehicle condition you describe below. If the vehicle differs materially on arrival we may re-quote; if the job cannot proceed because of misdescription, incorrect location or no-show, the £75 attendance fee applies. A £75 card pre-authorisation is taken when dispatch confirms your booking — it counts toward your job price.</div>
+  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>How Rescue Now works:</b> we are a booking and dispatch platform. Your recovery contract is with the independent operator who attends, and that operator is responsible for the recovery work and any damage arising from it. Rescue Now is not liable for disputes between customers and operators; we help by keeping the booking record, price agreement and arrival photos, and passing messages between you.</div>
 </div></header>
 <main><div class="wrap">
 <form id="f" novalidate>
@@ -1163,7 +1164,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <input class="hp" id="website" tabindex="-1" autocomplete="off">
   <button class="go" type="submit" id="go">Request my rescue</button>
   <div class="err" id="err"></div>
-  <p class="small">Rescue Now is a per-job recovery service, not breakdown-cover insurance. In a genuine emergency on a motorway or anywhere unsafe, call 999 first, then request us from a safe place.</p>
+  <p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. The operator who attends is an independent business responsible for the work; Rescue Now's role is booking, pricing and dispatch records. In a genuine emergency on a motorway or anywhere unsafe, call 999 first, then request us from a safe place.</p>
 </form>
 <div class="ok" id="ok"></div>
 </div></main>
@@ -1254,6 +1255,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <div><b>£75</b><span>minimum fare on every job — no job pays less</span></div>
   </div>
   <div class="assure"><b>You won't drive out for nothing.</b> If a customer misdescribes the vehicle and the job can't be done, you still get the £75 attendance payment — <b>£60 to you</b> — backed by the customer's card pre-authorisation. Just send arrival photos showing the real condition.</div>
+  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>Independent operators:</b> you work as your own business — the recovery contract is between you and the customer, and you are responsible for the work and your insurance. Rescue Now provides bookings, fixed pricing and dispatch records; it is not liable for disputes between operators and customers, and the standard 80/20 split applies to every charge (jobs, cancellations and attendance fees alike) so the platform never subsidises a job.</div>
 </div></header>
 <main><div class="wrap">
   <div class="steps"><span><b>Step 1</b> — register here (2 min)</span><span><b>Step 2</b> — Mario messages you for licence + insurance photos</span></div>
@@ -1364,7 +1366,7 @@ $("f").addEventListener("submit",async e=>{
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.4.0")
+    app = FastAPI(title="Rescue Now API", version="1.4.1")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -1507,7 +1509,7 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.4.0",
+            "version": "1.4.1",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
             "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests"],
