@@ -1088,6 +1088,18 @@ def create_app(store: Any = None) -> FastAPI:
             "features": ["quotes", "jobs", "drivers", "payments", "stats"],
         }
 
+    @app.get("/auth-check", tags=["health"])
+    def auth_check(request: Request) -> dict[str, Any]:
+        """Diagnostic: reports key/header lengths only, never values."""
+        header = request.headers.get("x-api-key")
+        return {
+            "env_key_set": bool(api_key),
+            "env_key_length": len(api_key) if api_key else 0,
+            "header_present": header is not None,
+            "header_length": len(header) if header else 0,
+            "match": bool(api_key) and header == api_key,
+        }
+
     @app.get("/pricing", tags=["pricing"], dependencies=[Depends(require_api_key)])
     def get_pricing() -> dict[str, Any]:
         rule = store.get_active_pricing_rule()
