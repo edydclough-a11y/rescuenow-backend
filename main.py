@@ -109,9 +109,9 @@ PAYMENT_STATUSES = (
 JOB_STATUSES = (
     "quoted", "requested", "searching", "assigned", "en_route_pickup",
     "arrived_pickup", "loaded", "en_route_dropoff", "delivered",
-    "completed", "cancelled", "failed_no_driver",
+    "completed", "cancelled", "failed_no_driver", "attended_misdescribed",
 )
-TERMINAL_STATUSES = ("completed", "cancelled")
+TERMINAL_STATUSES = ("completed", "cancelled", "attended_misdescribed")
 # Allowed forward transitions; `cancelled` is added for every non-terminal
 # state at validation time.
 TRANSITIONS: dict[str, tuple[str, ...]] = {
@@ -121,7 +121,7 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
     "failed_no_driver": ("searching",),
     "assigned": ("en_route_pickup", "searching"),
     "en_route_pickup": ("arrived_pickup",),
-    "arrived_pickup": ("loaded",),
+    "arrived_pickup": ("loaded", "attended_misdescribed"),
     "loaded": ("en_route_dropoff",),
     "en_route_dropoff": ("delivered",),
     "delivered": ("completed",),
@@ -955,7 +955,7 @@ class PaymentIn(BaseModel):
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.1.0")
+    app = FastAPI(title="Rescue Now API", version="1.2.0")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -1098,7 +1098,7 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
             "features": ["quotes", "jobs", "drivers", "payments", "stats"],
@@ -1248,6 +1248,7 @@ def create_app(store: Any = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="no fields to update")
         updates: dict[str, Any] = {}
         cancellation_fee = 0
+        attendance_fee = 0
         new_status = fields.get("status")
         if new_status is not None:
             if new_status not in JOB_STATUSES:
@@ -1278,6 +1279,15 @@ def create_app(store: Any = None) -> FastAPI:
                     updates["cancelled_at"] = now
                     if current in FEE_FROM_STATUSES:
                         cancellation_fee = int(store.get_active_pricing_rule()["cancellation_fee_pence"])
+                elif new_status == "attended_misdescribed":
+                    # Operator attended but the job cannot proceed because the
+                    # vehicle differs materially from its description (or the
+                    # customer is a no-show at the agreed location). The
+                    # minimum fare is charged as the attendance fee and split
+                    # at the normal payout rate, so the operator is paid for
+                    # attending. Evidence photos are recorded via job events.
+                    updates["cancelled_at"] = now
+                    attendance_fee = int(store.get_active_pricing_rule()["min_fare_pence"])
         if fields.get("driver_id") is not None:
             driver = store.get_driver(fields["driver_id"])
             if driver is None:
@@ -1294,16 +1304,35 @@ def create_app(store: Any = None) -> FastAPI:
             updates["scheduled_at"] = fields["scheduled_at"].isoformat()
         updated = store.update_job(job_id, updates) or job
         if updates.get("status"):
+            meta: dict[str, Any] = {}
+            if cancellation_fee:
+                meta["cancellation_fee_pence"] = cancellation_fee
+            if attendance_fee:
+                rule = store.get_active_pricing_rule()
+                meta["attendance_fee_pence"] = attendance_fee
+                meta["attendance_operator_pence"] = int(
+                    (Decimal(attendance_fee) * Decimal(str(rule["driver_payout_pct"])) / Decimal(100))
+                    .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
             store.add_event({
                 "id": _new_id(), "job_id": job_id, "actor_id": fields.get("cancelled_by"),
                 "event_type": "status_change", "from_status": job["status"],
                 "to_status": updates["status"], "lat": None, "lng": None,
-                "metadata": {"cancellation_fee_pence": cancellation_fee} if cancellation_fee else {},
+                "metadata": meta,
                 "created_at": _now_iso(),
             })
         view = job_view(updated, full=True)
         view["cancellation_fee_pence"] = cancellation_fee
         view["cancellation_fee_gbp"] = gbp(cancellation_fee)
+        view["attendance_fee_pence"] = attendance_fee
+        view["attendance_fee_gbp"] = gbp(attendance_fee)
+        if attendance_fee:
+            rule = store.get_active_pricing_rule()
+            op = int((Decimal(attendance_fee) * Decimal(str(rule["driver_payout_pct"])) / Decimal(100))
+                     .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            view["attendance_operator_pence"] = op
+            view["attendance_operator_gbp"] = gbp(op)
+            view["attendance_platform_pence"] = attendance_fee - op
+            view["attendance_platform_gbp"] = gbp(attendance_fee - op)
         return view
 
     # -- payments (record-only) ------------------------------------------------
