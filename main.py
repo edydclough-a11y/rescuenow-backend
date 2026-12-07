@@ -52,6 +52,14 @@ Auth:
     is set. When unset the API runs in documented dev mode (no auth) so
     local testing works out of the box. Set the key before deploying
     publicly.
+  - Public (no key needed): GET / (health), GET /auth-check (lengths
+    only), GET /pricing, and POST /quotes in compute-only mode. Prices
+    are public and a compute-only quote stores nothing, so the customer
+    app can price a rescue without holding a shared secret. A quote is
+    only stored (customer + job rows created) when a valid key is
+    presented; jobs, drivers, payments and stats always require the key.
+    Before real launch, replace the shared key with per-user auth tokens
+    (the app already has Firebase sign-in) for job creation.
 
 Payments are record-only: this service never touches card data. Real
 charging (Stripe PaymentIntents / Connect payouts) plugs in later; the
@@ -840,6 +848,7 @@ class CustomerIn(BaseModel):
 
 class QuoteIn(BaseModel):
     vehicle_class: str = "car"
+    vehicle_type: Optional[str] = None  # alias sent by the FlutterFlow app
     distance_miles: Optional[float] = Field(default=None, ge=0, le=2000)
     pickup_lat: Optional[float] = Field(default=None, ge=-90, le=90)
     pickup_lng: Optional[float] = Field(default=None, ge=-180, le=180)
@@ -861,6 +870,7 @@ class JobIn(BaseModel):
     customer: Optional[CustomerIn] = None
     customer_id: Optional[str] = None
     vehicle_class: str = "car"
+    vehicle_type: Optional[str] = None  # alias sent by the FlutterFlow app
     vehicle_registration: Optional[str] = Field(default=None, max_length=20)
     job_type: str = "breakdown"
     pickup_location: Optional[str] = Field(default=None, max_length=300)
@@ -945,7 +955,7 @@ class PaymentIn(BaseModel):
 # --------------------------------------------------------------------------
 
 def create_app(store: Any = None) -> FastAPI:
-    app = FastAPI(title="Rescue Now API", version="1.0.0")
+    app = FastAPI(title="Rescue Now API", version="1.1.0")
     store = store or build_store()
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
@@ -971,6 +981,11 @@ def create_app(store: Any = None) -> FastAPI:
     def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
         if api_key and x_api_key != api_key:
             raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+    def has_valid_key(x_api_key: Optional[str]) -> bool:
+        # Dev mode (no key configured) counts as authorised, matching
+        # require_api_key's behaviour.
+        return not api_key or x_api_key == api_key
 
     # -- helpers -----------------------------------------------------------
     def resolve_distance(body: Any) -> tuple[Decimal, str]:
@@ -1001,13 +1016,14 @@ def create_app(store: Any = None) -> FastAPI:
         return text
 
     def price(body: Any) -> tuple[dict[str, Any], dict[str, Any], str]:
-        if body.vehicle_class not in VEHICLE_CLASSES:
+        vehicle = getattr(body, "vehicle_type", None) or body.vehicle_class
+        if vehicle not in VEHICLE_CLASSES:
             raise HTTPException(status_code=422, detail=f"vehicle_class must be one of {VEHICLE_CLASSES}")
         rule = store.get_active_pricing_rule()
         distance, source = resolve_distance(body)
         ooh = resolve_ooh(body, rule)
         extras = [e.model_dump() for e in body.extras]
-        breakdown = compute_quote(rule, body.vehicle_class, distance, ooh, extras)
+        breakdown = compute_quote(rule, vehicle, distance, ooh, extras)
         return rule, breakdown, source
 
     def store_job_and_quote(body: Any, customer: dict[str, Any], rule: dict[str, Any],
@@ -1082,7 +1098,7 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
             "features": ["quotes", "jobs", "drivers", "payments", "stats"],
@@ -1100,8 +1116,9 @@ def create_app(store: Any = None) -> FastAPI:
             "match": bool(api_key) and header == api_key,
         }
 
-    @app.get("/pricing", tags=["pricing"], dependencies=[Depends(require_api_key)])
+    @app.get("/pricing", tags=["pricing"])
     def get_pricing() -> dict[str, Any]:
+        # Public: prices are shown to customers in the app, so no key.
         rule = store.get_active_pricing_rule()
         return {
             "rule": rule,
@@ -1114,8 +1131,11 @@ def create_app(store: Any = None) -> FastAPI:
         }
 
     # -- quotes --------------------------------------------------------------
-    @app.post("/quotes", tags=["quotes"], dependencies=[Depends(require_api_key)])
-    def create_quote(body: QuoteIn) -> dict[str, Any]:
+    @app.post("/quotes", tags=["quotes"])
+    def create_quote(body: QuoteIn, x_api_key: Optional[str] = Header(default=None)) -> dict[str, Any]:
+        # Public in compute-only mode: pricing a rescue stores nothing, so
+        # the customer app needs no shared secret. Storing a quote (which
+        # creates customer + job rows) requires a valid API key.
         rule, breakdown, source = price(body)
         result: dict[str, Any] = {
             "quote": quote_view(breakdown),
@@ -1123,7 +1143,9 @@ def create_app(store: Any = None) -> FastAPI:
             "pricing_rule": rule.get("name"),
             "stored": False,
         }
-        if body.customer is not None:
+        if body.customer is not None and not has_valid_key(x_api_key):
+            result["note"] = "quote computed only; a valid API key is required to save it"
+        if body.customer is not None and has_valid_key(x_api_key):
             customer = store.find_or_create_customer(body.customer.name, body.customer.phone, body.customer.email)
             job, quote = store_job_and_quote(body, customer, rule, breakdown)
             result.update({
