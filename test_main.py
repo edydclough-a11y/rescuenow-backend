@@ -112,9 +112,52 @@ def test_health(client):
 
 def test_auth_rejection_without_key(client):
     assert client.get("/jobs").status_code == 401
-    assert client.post("/quotes", json={"distance_miles": 10}).status_code == 401
     assert client.get("/jobs", headers={"X-API-Key": "wrong"}).status_code == 401
     assert client.get("/jobs", headers=HEADERS).status_code == 200
+    assert client.get("/stats").status_code == 401
+    assert client.post("/jobs", json={}).status_code == 401
+
+
+def test_pricing_is_public(client):
+    r = client.get("/pricing")
+    assert r.status_code == 200
+    assert r.json()["base_fee_gbp"] == "£65.00"
+
+
+def test_public_compute_only_quote(client):
+    # No key: pricing a rescue stores nothing, so it is public.
+    r = client.post("/quotes", json={
+        "vehicle_type": "car", "distance_miles": 17.5, "out_of_hours": False,
+        "pickup_postcode": "SL2 5HG", "dropoff_postcode": "RG1 1AA",
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["stored"] is False
+    assert body["quote"]["total_pence"] == 9250
+
+
+def test_public_quote_with_customer_is_not_stored(client):
+    r = client.post("/quotes", json={
+        "vehicle_class": "car", "distance_miles": 17.5, "out_of_hours": False,
+        "pickup_location": "Slough", "dropoff_location": "Reading",
+        "customer": CUSTOMER,
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["stored"] is False
+    assert "job_id" not in body
+    # Nothing was written: the job list is still empty.
+    jobs = client.get("/jobs", headers=HEADERS).json()
+    assert jobs["total"] == 0
+    assert jobs["items"] == []
+
+
+def test_vehicle_type_alias_prices_as_van(client):
+    r = client.post("/quotes", json={
+        "vehicle_type": "van", "distance_miles": 10, "out_of_hours": False,
+    })
+    assert r.status_code == 200
+    assert r.json()["quote"]["vehicle_class"] == "van"
 
 
 def test_compute_only_quote(client):
@@ -228,6 +271,41 @@ def test_cancellation_fee_only_once_en_route(client):
     assert r.json()["cancelled_at"]
 
 
+def test_attended_misdescribed_charges_minimum_fare(client):
+    # Operator attends; vehicle materially differs from its description.
+    # The £75 minimum fare is charged as the attendance fee, split 80/20.
+    body = make_job(client)
+    job_id = body["job_id"]
+    client.post("/jobs", headers=HEADERS, json={"job_id": job_id})
+    client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "searching"})
+    driver = register_driver(client, phone="07700900088")
+    client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                 json={"status": "assigned", "driver_id": driver["id"]})
+    client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "en_route_pickup"})
+    client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "arrived_pickup"})
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                     json={"status": "attended_misdescribed",
+                           "cancellation_reason": "Two wheels missing; cannot load safely"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["status"] == "attended_misdescribed"
+    assert data["attendance_fee_pence"] == 7500
+    assert data["attendance_operator_pence"] == 6000
+    assert data["attendance_platform_pence"] == 1500
+    # Terminal: no further transitions.
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "loaded"})
+    assert r.status_code == 409
+
+
+def test_attended_misdescribed_requires_arrival(client):
+    body = make_job(client)
+    job_id = body["job_id"]
+    client.post("/jobs", headers=HEADERS, json={"job_id": job_id})
+    r = client.patch(f"/jobs/{job_id}", headers=HEADERS,
+                     json={"status": "attended_misdescribed"})
+    assert r.status_code == 409
+
+
 def test_fresh_job_creation(client):
     r = client.post("/jobs", headers=HEADERS, json={
         "customer": CUSTOMER, "vehicle_class": "van", "distance_miles": 10,
@@ -321,3 +399,67 @@ def test_pricing_endpoint(client):
     assert body["rule"]["base_fee_pence"] == 6500
     assert body["long_rate_pence"]["car"] == 160
     assert body["min_fare_gbp"] == "£75.00"
+
+
+SIGNUP = {
+    "name": "Test Operator", "phone": "07700 900123", "email": "op@example.co.uk",
+    "base_area": "Slough SL2", "service_radius_miles": 30,
+    "hours_text": "Mon-Sat 07:00-19:00", "licence_categories": ["B", "C1"],
+    "licence_expiry": "2030-01-01", "hire_reward_expiry": "2027-06-30",
+    "vehicles_carried_limit_gbp": 50000, "declares_hire_reward": True,
+    "vehicle_type": "flatbed", "vehicle_make": "Iveco", "vehicle_model": "Daily",
+    "registration": "ab12 cde", "mot_expiry": "2027-03-15", "max_payload_kg": 3500,
+    "has_winch": True, "has_jump_pack": True, "motorway_work": True,
+    "consent": True,
+}
+
+
+def test_operator_signup_creates_pending_driver(client):
+    r = client.post("/operator-signups", json=SIGNUP)  # public: no API key
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["status"] == "pending_verification"
+    assert body["reference"].startswith("RN-")
+    assert body["signup_recorded"] is True
+    driver = client.get(f"/drivers/{body['driver_id']}", headers=HEADERS).json()
+    assert driver["verification_status"] == "pending"
+    assert driver["is_online"] is False
+    assert driver["licence_categories"] == ["B", "C1"]
+    assert driver["service_radius_km"] == 48
+    assert driver["vehicles"][0]["registration"] == "AB12CDE"
+    assert driver["vehicles"][0]["insurance_expiry"] == "2027-06-30"
+
+
+def test_operator_signup_duplicate_phone_rejected(client):
+    assert client.post("/operator-signups", json=SIGNUP).status_code == 201
+    again = dict(SIGNUP, phone="+447700900123", registration="XY99ZZZ")
+    r = client.post("/operator-signups", json=again)
+    assert r.status_code == 409
+
+
+def test_operator_signup_guards(client):
+    r = client.post("/operator-signups", json=dict(SIGNUP, consent=False))
+    assert r.status_code == 422
+    r = client.post("/operator-signups", json=dict(SIGNUP, website="http://spam.example"))
+    assert r.status_code == 422
+    r = client.post("/operator-signups", json=dict(SIGNUP, hire_reward_expiry="30/06/2027"))
+    assert r.status_code == 422
+
+
+def test_operator_signup_list_requires_key_and_enriches(client):
+    client.post("/operator-signups", json=SIGNUP)
+    assert client.get("/operator-signups").status_code == 401
+    r = client.get("/operator-signups", headers=HEADERS)
+    assert r.status_code == 200
+    item = r.json()["items"][0]
+    assert item["details"]["vehicles_carried_limit_gbp"] == 50000
+    assert item["details"]["kit"]["winch"] is True
+    assert item["driver"]["name"] == "Test Operator"
+    assert item["driver"]["verification_status"] == "pending"
+
+
+def test_operator_signup_page_serves_html(client):
+    r = client.get("/operator-signup")
+    assert r.status_code == 200
+    assert "Register as an operator" in r.text
+    assert "£60 to you" in r.text
