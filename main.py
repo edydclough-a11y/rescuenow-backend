@@ -1463,8 +1463,8 @@ OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
     <select id="doctype">
       <option value="driving_licence">Driving licence (front photo)</option>
       <option value="insurance_certificate">Hire-and-reward insurance certificate</option>
-      <option value="mot_certificate">MOT certificate</option>
-      <option value="other">Other document</option>
+      <option value="mot_certificate">MOT certificate (optional)</option>
+      <option value="other">Other document (e.g. vehicle weight plate)</option>
     </select>
     <label for="file">Photo or PDF</label>
     <input id="file" type="file" accept="image/*,.pdf">
@@ -1478,7 +1478,7 @@ OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
 <script>
 const $=id=>document.getElementById(id);
 const q=new URLSearchParams(location.search); if(q.get("ref")){$("ref").value=q.get("ref")}
-const LABELS={driving_licence:"Driving licence",insurance_certificate:"Hire-and-reward insurance",mot_certificate:"MOT certificate",other:"Other"};
+const LABELS={driving_licence:"Driving licence",insurance_certificate:"Hire-and-reward insurance",mot_certificate:"MOT certificate (optional)",other:"Other"};
 async function refresh(){
   const ref=$("ref").value.trim(), phone=$("phone").value.trim();
   if(!ref||!phone){$("status").innerHTML="";return}
@@ -1488,7 +1488,7 @@ async function refresh(){
     if(!r.ok){$("status").innerHTML='<span class="hint">Reference + mobile not recognised yet.</span>';return}
     const have=new Set((d.documents||[]).map(x=>x.doc_type));
     $("status").innerHTML=["driving_licence","insurance_certificate","mot_certificate"].map(t=>
-      '<div class="docrow"><span>'+LABELS[t]+'</span><span class="badge'+(have.has(t)?" done":"")+'">'+(have.has(t)?"Uploaded ✓":"Needed")+'</span></div>').join("");
+      '<div class="docrow"><span>'+LABELS[t]+'</span><span class="badge'+(have.has(t)?" done":"")+'">'+(have.has(t)?"Uploaded ✓":(t==="mot_certificate"?"Optional":"Needed"))+'</span></div>').join("");
   }catch(e){}
 }
 $("ref").addEventListener("change",refresh); $("phone").addEventListener("change",refresh);
