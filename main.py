@@ -1253,7 +1253,7 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
 RESCUE_REQUEST_PAGE_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rescue Now — vehicle rescue &amp; transport, Slough &amp; Berkshire</title>
+<title>Rescue Now — vehicle rescue &amp; transport across the UK</title>
 <style>
 :root{--ink:#14202e;--accent:#e8590c;--line:#d8dee6;--mut:#5a6a7a}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:#f4f6f9}
@@ -1290,7 +1290,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
 <header><div class="wrap">
   <div class="brand">RESCUE NOW</div>
   <h1>Broken down? We&rsquo;ll come and get you.</h1>
-  <p class="sub">Emergency vehicle rescue and planned vehicle movements across Slough &amp; Berkshire. Fixed, transparent prices — no membership, no call-centre runaround.</p>
+  <p class="sub">Emergency vehicle rescue and planned vehicle movements across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available; we never promise a truck where none is verified. Fixed, transparent prices — no membership, no call-centre runaround.</p>
   <div class="deal">
     <div><b>£90</b><span>emergency minimum, first 5 miles in £75 base</span></div>
     <div><b>£65</b><span>planned movement minimum, booked ahead</span></div>
@@ -1461,7 +1461,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
 <header class="hero"><div class="wrap">
   <div class="brand">RESCUE NOW · OPERATORS</div>
   <h1>Get paid to rescue.<br>Sign up in 2 minutes.</h1>
-  <p class="sub">Recovery jobs around Slough &amp; Berkshire, sent to you by dispatch. No joining fee, no exclusivity — take jobs when you're free.</p>
+  <p class="sub">Recovery jobs across the UK in your own area, sent to you by dispatch. Wherever you are based — England, Scotland, Wales or Northern Ireland — register and we will send jobs near you. No joining fee, no exclusivity — take jobs when you're free.</p>
   <div class="deal">
     <div><b>75%</b><span>of every job price is yours, paid weekly</span></div>
     <div><b>£67.50</b><span>minimum emergency job pays you £67.50 (75% of £90)</span></div>
@@ -1479,7 +1479,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <label for="phone">Mobile (WhatsApp) *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
     <label for="email">Email</label><input id="email" type="email" autocomplete="email">
     <div class="row">
-      <div><label for="base">Base town / postcode *</label><input id="base" placeholder="Slough SL2" required></div>
+      <div><label for="base">Base town / postcode *</label><input id="base" placeholder="e.g. Manchester M1" required></div>
       <div><label for="radius">Radius you'll travel (miles)</label><input id="radius" type="number" min="5" max="200" value="30"></div>
     </div>
     <label for="hours">Hours you're usually available</label><input id="hours" placeholder="e.g. Mon–Sat 07:00–19:00, nights OK">
@@ -1542,7 +1542,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <ol id="next" style="margin:0;padding-left:20px"></ol>
     <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
   </section>
-  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a></p>
+  <p class="foot">Rescue Now · UK-wide operator network building · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a></p>
 </div></main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -1682,9 +1682,9 @@ refresh();
 HOME_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rescue Now — fixed-price vehicle rescue, Slough & Berkshire</title>
+<title>Rescue Now — fixed-price vehicle rescue across the UK</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<meta name="description" content="Instant fixed-price vehicle rescue and planned movements in Slough & Berkshire. No membership. Quote, coverage, payload and breakdown tools.">
+<meta name="description" content="Instant fixed-price vehicle rescue and planned movements across the UK — England, Scotland, Wales and Northern Ireland. No membership. Quote, coverage, payload and breakdown tools.">
 <style>
 :root{--ink:#101c2a;--accent:#e8590c;--accent2:#ffb37a;--line:#d8dee6;--mut:#5a6a7a;--bg:#f4f6f9;--ok:#137333}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
@@ -1718,8 +1718,8 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 </style></head><body>
 <header><div class="wrap">
 <div class="brand">RESCUE <span>NOW</span></div>
-<h1>Broken down in Slough or Berkshire? Fixed price. No membership.</h1>
-<p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. Launching in Slough &amp; Berkshire — we never claim coverage we don't have.</p>
+<h1>Broken down anywhere in the UK? Fixed price. No membership.</h1>
+<p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. UK-wide across England, Scotland, Wales and Northern Ireland — our nationwide network is building, so availability depends on verified operators near you. We never promise a truck where none is verified.</p>
 <div class="stats">
 <div><b>£90</b><span>emergency minimum fare</span></div>
 <div><b>£65</b><span>planned movement minimum</span></div>
@@ -1753,15 +1753,15 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 
 <section class="panel" id="p-coverage">
 <div class="card"><h2>Coverage checker</h2>
-<p>Launch patch is Slough &amp; Berkshire. Enter a pickup postcode area to see where you stand — honestly.</p>
-<label>Pickup postcode</label><input id="pc" placeholder="e.g. SL2 5HG" autocomplete="postal-code">
+<p>Requests are accepted UK-wide. Enter any UK pickup postcode — England, Scotland, Wales or Northern Ireland — to see where you stand, honestly.</p>
+<label>Pickup postcode</label><input id="pc" placeholder="e.g. SL1, M1, EH1, CF10" autocomplete="postal-code">
 <button class="act" id="pcbtn">Check coverage</button><div class="out" id="pcout" style="display:none"></div></div>
 <div class="card"><h2>How it works</h2><p>1. Quote instantly. 2. Request with honest triage answers. 3. Dispatch confirms price and operator. 4. Operator attends — your contract is with that independent operator; Rescue Now keeps the booking, price and photo record.</p></div>
 </section>
 
 
 <section class="panel" id="p-map">
-<div class="card"><h2>Operators live in the area</h2>
+<div class="card"><h2>Operators live across the UK</h2>
 <p>Approved operators who choose to share their location appear here as approximate areas (about 1km — never exact, no names or plates). Refreshes every 30 seconds.</p>
 <div id="livemap" style="height:380px;border-radius:12px;border:1px solid var(--line);z-index:0"></div>
 <div class="out" id="mapout">Loading live operators…</div>
@@ -1800,7 +1800,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 
 <section class="panel" id="p-operators">
 <div class="card"><h2>Operator earnings calculator</h2>
-<p>75% of every charge — jobs, cancellations and attendance fees. Paid weekly. No subsidies, no surprises.</p>
+<p>75% of every charge — jobs, cancellations and attendance fees. Paid weekly. No subsidies, no surprises. Operators wanted UK-wide: England, Scotland, Wales and Northern Ireland — jobs in your own area.</p>
 <label>Jobs per week: <span id="oj">8</span></label><input type="range" id="ojr" min="1" max="40" value="8">
 <label>Average job price £</label><input id="op" type="number" value="110">
 <div class="out" id="oout"></div>
@@ -1813,7 +1813,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <details><summary>Is this breakdown-cover insurance?</summary><p>No. Rescue Now is a booking and dispatch platform, pay-per-job, no membership. The attending independent operator is responsible for the recovery work.</p></details>
 <details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes.</p></details>
 <details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the attendance fee applies (£90 emergency / £65 planned).</p></details>
-<details><summary>Where do you cover?</summary><p>Launching Slough &amp; Berkshire. Use the coverage checker; outside the patch, ask and we'll say honestly if we can help.</p></details>
+<details><summary>Where do you cover?</summary><p>All across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available. Our nationwide network is building, so availability varies by area and we never promise a truck where none is verified. Use the coverage checker with any UK postcode.</p></details>
 <details><summary>Who is liable if my vehicle is damaged?</summary><p>The independent operator who attends — your recovery contract is with them, and damage or disputes are between you and that operator (and their insurer). Rescue Now is booking technology only; we can pass messages and share the booking record, but we are not liable for the job. See our <a href="/terms">terms</a>.</p></details>
 <details><summary>Who pays tax on a job?</summary><p>Each side pays its own. Operators keep 75% of every charge and are solely responsible for their income tax, National Insurance and VAT. Customers are responsible for any tax or charge that is legally theirs.</p></details>
 <details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
@@ -1838,12 +1838,12 @@ async function quote(){const m=+$("qm").value;$("qmiles").textContent=m;
  (q.extras_pence?'<tr><td>Minimum-fare adjustment</td><td>'+gbp(q.extras_pence)+'</td></tr>':'')+
  '<tr><td>Cancellation once en route</td><td>'+gbp(q.cancellation_fee_pence)+'</td></tr></table>';}
 $("qm").oninput=quote;$("qv").onchange=quote;$("qt").onchange=quote;quote();
-$("pcbtn").onclick=()=>{const pc=$("pc").value.trim().toUpperCase();const area=(pc.match(/^[A-Z]+/)||[""])[0];
- const core=["SL","RG"],near=["HP","UB","TW","GU","KT","OX","WD","HA"];
+$("pcbtn").onclick=()=>{const pc=$("pc").value.trim().toUpperCase().replace(/\s+/g," ");
+ const valid=/^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$/.test(pc)||/^[A-Z]{1,2}\d[A-Z\d]?$/.test(pc);
  $("pcout").style.display="block";
- $("pcout").innerHTML=core.includes(area)?"<b style='color:var(--ok)'>In our launch patch.</b> Request now and dispatch will confirm."
- :near.includes(area)?"<b>Just outside the launch patch.</b> Send a request — if an approved operator can cover it, dispatch confirms price first. No promise until then."
- :"<b>Outside current coverage.</b> We're launching Slough & Berkshire first and won't pretend otherwise. Planned long-distance moves: ask via the request form.";};
+ $("pcout").innerHTML=valid
+ ?"<b style='color:var(--ok)'>UK-wide request accepted for "+pc+".</b> Rescue Now covers England, Scotland, Wales and Northern Ireland. Our nationwide network is building, so availability depends on verified local operators near you — send the request and dispatch confirms honestly whether an approved operator can cover you, at the fixed price, before anything is dispatched. We never promise a truck where none is verified."
+ :"<b>Enter a valid UK postcode</b> (e.g. SL1, M1 1AA, EH1 1AA, CF10 1AA) and we'll check it UK-wide.";};
 function payload(){const cap=+$("gvw").value-+$("kerb").value,v=+$("vw").value;
  $("payout").innerHTML=!v?"Payload available: <b>"+cap+" kg</b>. Enter your vehicle weight."
  :v<=cap?"<b style='color:var(--ok)'>Fits.</b> "+v+" kg within "+cap+" kg payload ("+(cap-v)+" kg spare)."
@@ -1875,11 +1875,11 @@ async function refreshLive(){
    liveMarkers.push(mk);});
   $("mapout").innerHTML=d.count
    ?"<b>"+d.count+" operator(s) live now</b> — "+Object.entries(d.by_area).map(([a,n])=>n+" in "+a).join(", ")+". Request a rescue and dispatch assigns the nearest approved operator."
-   :"<b>Operators joining — coverage building.</b> Nobody is sharing a live location right now. That does not mean no help: request a rescue and dispatch will confirm honestly whether an approved operator can cover you.";
+   :"<b>Operators joining across the UK — nationwide coverage building.</b> Nobody is sharing a live location right now. That does not mean no help: requests are accepted UK-wide, and dispatch will confirm honestly whether an approved operator can cover you.";
  }catch(e){$("mapout").textContent="Live map unavailable right now — request a rescue and dispatch confirms.";}}
 function initLiveMap(){
  if(liveMap){liveMap.invalidateSize();refreshLive();return;}
- liveMap=L.map("livemap").setView([51.5105,-0.5950],11);
+ liveMap=L.map("livemap").setView([54.5,-3.5],6);
  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap contributors"}).addTo(liveMap);
  refreshLive();mapTimer=setInterval(refreshLive,30000);}
 document.querySelectorAll("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
@@ -1948,16 +1948,30 @@ def _approx_coord(value: float, step: float) -> float:
 def _area_label(lat: float, lng: float) -> str:
     towns = [("Slough", 51.510, -0.595), ("Windsor", 51.483, -0.604),
              ("Maidenhead", 51.522, -0.719), ("Reading", 51.454, -0.978),
-             ("Bracknell", 51.416, -0.754), ("High Wycombe", 51.628, -0.748),
-             ("Uxbridge", 51.546, -0.478), ("Heathrow", 51.470, -0.454)]
+             ("London", 51.507, -0.128), ("Manchester", 53.481, -2.243),
+             ("Birmingham", 52.486, -1.890), ("Leeds", 53.801, -1.549),
+             ("Liverpool", 53.408, -2.992), ("Sheffield", 53.381, -1.470),
+             ("Bristol", 51.454, -2.588), ("Newcastle", 54.978, -1.617),
+             ("Nottingham", 52.954, -1.158), ("Southampton", 50.905, -1.404),
+             ("Exeter", 50.718, -3.534), ("Edinburgh", 55.953, -3.188),
+             ("Glasgow", 55.864, -4.252), ("Aberdeen", 57.149, -2.094),
+             ("Inverness", 57.478, -4.224), ("Cardiff", 51.481, -3.179),
+             ("Swansea", 51.621, -3.943), ("Belfast", 54.597, -5.930),
+             ("Derry", 54.997, -7.309)]
     best, best_d = None, 1e9
     for name, tlat, tlng in towns:
         d = haversine_miles(lat, lng, tlat, tlng)
         if float(d) < best_d:
             best, best_d = name, float(d)
-    if best and best_d <= 8:
+    if best and best_d <= 12:
         return best + " area"
-    return "Berkshire area" if 51.2 < lat < 51.8 and -1.3 < lng < -0.2 else "Outside launch patch"
+    if lng < -5.4 and lat > 54.0:
+        return "Northern Ireland"
+    if lat >= 55.0:
+        return "Scotland"
+    if lng < -2.7 and 51.3 < lat < 53.4:
+        return "Wales"
+    return "England"
 
 
 def _prune_locations(now: Optional[float] = None) -> None:
@@ -2197,10 +2211,13 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 <h2>8. Safety and legality</h2>
 <p>In a genuine emergency, or anywhere unsafe, call 999 first. Operators must only accept work they are licensed and insured to do; planned movements of vehicles that are not broken down can require an operator licence for trucks over 3,500kg, and operators must decline work they are not legal for. No operator is dispatched until their licence and hire-and-reward insurance have been checked and approved — that check is for platform standards and does not make Rescue Now responsible for the operator&rsquo;s work.</p>
 
-<h2>9. Accepting these terms</h2>
+<h2>9. UK-wide coverage — honest availability</h2>
+<p>Rescue Now accepts requests <b>all across the UK — England, Scotland, Wales and Northern Ireland</b> — and recruits operators nationwide. Our network is building, so availability depends on verified local operators near the pickup. A request is matched only where an approved operator is available; we never promise a truck where none is verified, and dispatch confirms availability and price before anything is dispatched.</p>
+
+<h2>10. Accepting these terms</h2>
 <p>By ticking the acceptance box on the rescue request or operator sign-up, you accept these terms. If you do not accept them, do not use the platform. We may update these terms; the version on this page when you book or sign up is the one that applies to that booking or sign-up.</p>
 
-<p class="small">Rescue Now · Slough &amp; Berkshire launch patch · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
+<p class="small">Rescue Now · UK-wide · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
 </div></div></main></body></html>
 """
 
@@ -2356,10 +2373,10 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.8.0",
+            "version": "1.9.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation", "uk_wide"],
         }
 
     @app.get("/app", tags=["health"])

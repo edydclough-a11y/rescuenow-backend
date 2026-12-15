@@ -561,9 +561,35 @@ def test_home_page_tabs_and_tools(client):
     assert page.status_code == 200
     for marker in ("Instant fixed-price quote", "Coverage checker", "Payload checker",
                    "Operator earnings calculator", "Broken down? Do this first",
-                   "Slough", "/request-rescue", "/operator-signup"):
+                   "UK-wide", "England, Scotland, Wales and Northern Ireland",
+                   "/request-rescue", "/operator-signup"):
         assert marker in page.text, marker
-    assert "UK-wide" not in page.text and "nationwide" not in page.text.lower()
+    assert "launch patch" not in page.text.lower()
+    assert "Outside current coverage" not in page.text
+    # coverage checker accepts UK postcodes nationwide, honest availability
+    for pc in ("SL1", "M1", "EH1", "CF10"):
+        assert pc in page.text
+    assert "never promise a truck where none is verified" in page.text
+    assert "setView([54.5,-3.5],6)" in page.text  # live map defaults to UK view
+
+
+def test_uk_wide_copy_and_area_labels(client):
+    for path in ("/request-rescue", "/operator-signup", "/terms"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert "UK" in page.text
+        assert "launch patch" not in page.text.lower()
+    assert "England, Scotland, Wales and Northern Ireland" in client.get("/terms").text
+    import main as _m
+    assert _m._area_label(51.510, -0.595) == "Slough area"
+    import main as _m
+    assert _m._area_label(53.481, -2.243) == "Manchester area"
+    import main as _m
+    assert _m._area_label(55.953, -3.188) == "Edinburgh area"
+    import main as _m
+    assert _m._area_label(51.481, -3.179) == "Cardiff area"
+    import main as _m
+    assert _m._area_label(54.597, -5.930) == "Belfast area"
 
 
 def test_root_html_for_browsers_json_for_api(client):
@@ -727,7 +753,7 @@ def test_operator_location_validation_and_stale_ttl(client):
 
 def test_live_map_and_navigate_pages(client):
     home = client.get("/app").text
-    for marker in ("Live map", "Operators live in the area", "operators joining",
+    for marker in ("Live map", "Operators live across the UK", "operators joining",
                    "coverage building", "leaflet", "OpenStreetMap contributors",
                    "share my live location", "every 20 seconds", "/navigate",
                    "approximate"):
