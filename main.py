@@ -2175,7 +2175,7 @@ CONTRACT_VERSION = "2026-12-15 v1"
 
 
 def contract_html(job: Optional[dict[str, Any]] = None) -> str:
-    """Plain-English Client-Operator Recovery Contract. Public template when
+    """Client-Operator Recovery Contract. Public template when
     job is None; filled, printable copy (with e-signature status) per job."""
     j = job or {}
     def v(key: str, blank: str = "— to be completed on booking —") -> str:
@@ -2213,7 +2213,7 @@ a{{color:#0b5cad}}.small{{font-size:12.5px;color:var(--mut);line-height:1.5}}
 </style></head><body>
 <header><div class="wrap"><div class="brand">RESCUE NOW</div>
 <h1>Client–Operator Recovery Contract</h1>
-<p class="sub">Plain English. This contract is between the client and the independent operator. Rescue Now only provides the booking technology — it is not a party to this contract.</p>
+<p class="sub">This contract is between the client and the independent operator. Rescue Now only provides the booking technology — it is not a party to this contract.</p>
 </div></header>
 <main><div class="wrap"><div class="card">
 
@@ -2341,7 +2341,7 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 </style></head><body>
 <header><div class="wrap"><div class="brand">RESCUE NOW</div>
 <h1>Terms — who is responsible for what</h1>
-<p class="sub">Plain English. Rescue Now is the booking technology. The recovery itself is between you and the independent operator.</p>
+<p class="sub">Rescue Now is the booking technology. The recovery itself is between you and the independent operator.</p>
 </div></header>
 <main><div class="wrap"><div class="card">
 
