@@ -819,3 +819,26 @@ def test_client_operator_contract_flow(client):
     accept_page = client.get("/contract/accept")
     assert accept_page.status_code == 200
     assert "Accept this job" in accept_page.text
+
+
+def test_logo_and_icons(client):
+    home = client.get("/app")
+    assert home.status_code == 200
+    assert 'class="rn-logo"' in home.text and "Rescue Now logo" in home.text
+    assert "/favicon.svg" in home.text and "/apple-touch-icon.png" in home.text
+    for path in ("/terms", "/contract", "/request-rescue",
+                 "/operator-signup", "/operator-documents", "/navigate"):
+        page = client.get(path)
+        assert page.status_code == 200, path
+        assert 'class="rn-logo"' in page.text, path
+        assert "__RN_" not in page.text, path
+    fav = client.get("/favicon.svg")
+    assert fav.status_code == 200
+    assert fav.headers["content-type"].startswith("image/svg+xml")
+    assert "<svg" in fav.text and "#e8590c" in fav.text
+    assert client.get("/logo.svg").status_code == 200
+    ico = client.get("/favicon.ico")
+    assert ico.status_code == 200 and ico.content[:8] == b"\x89PNG\r\n\x1a\n"
+    apple = client.get("/apple-touch-icon.png")
+    assert apple.status_code == 200 and apple.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(apple.content) > 5000

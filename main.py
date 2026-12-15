@@ -1268,10 +1268,262 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
         "message": "We could not describe that photo automatically — your photo is still required; please type the description yourself."})
 
 
+
+# --- Rescue Now logo (hand-coded SVG, no external assets) ------------------
+# Motif: amber location pin with a white tow hook inside, over a road swoosh,
+# on a dark-navy rounded square. Bold shapes so it stays readable at 16px.
+LOGO_SVG = """<svg class="rn-logo" width="44" height="44" viewBox="0 0 64 64" role="img" aria-label="Rescue Now logo" style="flex:none;border-radius:11px;vertical-align:middle"><defs><linearGradient id="rnbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e344d"/><stop offset="1" stop-color="#0f2a44"/></linearGradient><linearGradient id="rnpin" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb400"/><stop offset="1" stop-color="#e8590c"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="14" fill="url(#rnbg)"/><path d="M32 7c-8.8 0-15 6.4-15 14.6C17 32.4 32 50 32 50s15-17.6 15-28.4C47 13.4 40.8 7 32 7z" fill="url(#rnpin)"/><circle cx="32" cy="22.5" r="9.5" fill="#0f2a44"/><path d="M27.5 28.5V17h9.5v5.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M37 22.5a4.2 4.2 0 1 1-4.2 4.2" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/><path d="M9 55.5Q32 49.5 55 55.5" fill="none" stroke="#ffb400" stroke-width="2.6" stroke-linecap="round"/><path d="M21 55.8h4M30 54.9h4M39 55.8h4" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>"""
+
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e344d"/><stop offset="1" stop-color="#0f2a44"/></linearGradient><linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb400"/><stop offset="1" stop-color="#e8590c"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="14" fill="url(#b)"/><path d="M32 7c-8.8 0-15 6.4-15 14.6C17 32.4 32 50 32 50s15-17.6 15-28.4C47 13.4 40.8 7 32 7z" fill="url(#p)"/><circle cx="32" cy="22.5" r="9.5" fill="#0f2a44"/><path d="M27.5 28.5V17h9.5v5.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M37 22.5a4.2 4.2 0 1 1-4.2 4.2" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/><path d="M9 55.5Q32 49.5 55 55.5" fill="none" stroke="#ffb400" stroke-width="2.6" stroke-linecap="round"/><path d="M21 55.8h4M30 54.9h4M39 55.8h4" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>"""
+
+ICON_LINKS = ('<link rel="icon" type="image/svg+xml" href="/favicon.svg">'
+              '<link rel="icon" type="image/png" sizes="32x32" href="/favicon.ico">'
+              '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">'
+              '<meta name="theme-color" content="#0f2a44">')
+
+# Raster icons (generated from the same motif; embedded so no static files).
+APPLE_TOUCH_ICON_PNG_B64 = (
+    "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"
+)
+FAVICON_PNG_B64 = (
+    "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"
+)
+
+
 RESCUE_REQUEST_PAGE_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — vehicle rescue &amp; transport across the UK</title>
+__RN_ICON_LINKS__
 <style>
 :root{--ink:#14202e;--accent:#e8590c;--line:#d8dee6;--mut:#5a6a7a}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:#f4f6f9}
@@ -1306,7 +1558,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
 .hp{position:absolute;left:-9999px;top:-9999px}
 </style></head><body>
 <header><div class="wrap">
-  <div class="brand">RESCUE NOW</div>
+  <div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE NOW</span></div>
   <h1>Broken down? We&rsquo;ll come and get you.</h1>
   <p class="sub">Emergency vehicle rescue and planned vehicle movements across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available; we never promise a truck where none is verified. Fixed, transparent prices — no membership, no call-centre runaround.</p>
   <div class="deal">
@@ -1439,6 +1691,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — Operator sign-up</title>
+__RN_ICON_LINKS__
 <style>
   :root{--navy:#0e1626;--navy2:#16233c;--amber:#ffb400;--ink:#101828;--mut:#5b6b82;--line:#d9e1ee;--ok:#0a7d4f;--err:#b3261e}
   *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef2f8}
@@ -1479,7 +1732,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <header class="hero"><div class="wrap">
-  <div class="brand">RESCUE NOW · OPERATORS</div>
+  <div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE NOW · OPERATORS</span></div>
   <h1>Get paid to rescue.<br>Sign up in 2 minutes.</h1>
   <p class="sub">Recovery jobs across the UK in your own area, sent to you by dispatch. Wherever you are based — England, Scotland, Wales or Northern Ireland — register and we will send jobs near you. No joining fee, no exclusivity — take jobs when you're free.</p>
   <div class="deal">
@@ -1612,6 +1865,7 @@ OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — Upload your documents</title>
+__RN_ICON_LINKS__
 <style>
   :root{--navy:#0e1626;--amber:#ffb400;--ink:#101828;--mut:#5b6b82;--line:#d9e1ee;--ok:#0a7d4f;--err:#b3261e}
   *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef2f8}
@@ -1632,7 +1886,7 @@ OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><h1>Rescue Now — documents</h1><p>Just two things: licence + hire-and-reward insurance. That is the legal minimum — everything else is optional.</p></header>
+<header><div style="display:flex;align-items:center;gap:12px">__RN_LOGO__<h1>Rescue Now — documents</h1></div><p>Just two things: licence + hire-and-reward insurance. That is the legal minimum — everything else is optional.</p></header>
 <main>
   <div class="card">
     <label for="ref">Your reference (e.g. RN-ABC123)</label>
@@ -1705,6 +1959,7 @@ HOME_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — fixed-price vehicle rescue across the UK</title>
+__RN_ICON_LINKS__
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <meta name="description" content="Instant fixed-price vehicle rescue and planned movements across the UK — England, Scotland, Wales and Northern Ireland. No membership. Quote, coverage, payload and breakdown tools.">
 <style>
@@ -1739,7 +1994,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 @media(max-width:560px){.stats{grid-template-columns:1fr 1fr}h1{font-size:26px}}
 </style></head><body>
 <header><div class="wrap">
-<div class="brand">RESCUE <span>NOW</span></div>
+<div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE <span>NOW</span></span></div>
 <h1>Broken down anywhere in the UK? Fixed price. No membership.</h1>
 <p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. UK-wide across England, Scotland, Wales and Northern Ireland — our nationwide network is building, so availability depends on verified operators near you. We never promise a truck where none is verified.</p>
 <div class="stats">
@@ -2018,6 +2273,7 @@ NAVIGATE_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — driver navigation</title>
+__RN_ICON_LINKS__
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{--ink:#101c2a;--accent:#e8590c;--line:#d8dee6;--mut:#5a6a7a;--ok:#137333;--bad:#b3261e}
@@ -2042,7 +2298,7 @@ ol.turns{margin:8px 0;padding-left:22px;line-height:1.7;font-size:15px}
 .small{font-size:12.5px;color:var(--mut);line-height:1.55}
 @media(max-width:560px){.dash{grid-template-columns:1fr 1fr}}
 </style></head><body>
-<header><div class="wrap"><div class="brand">RESCUE <span>NOW</span></div>
+<header><div class="wrap"><div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE <span>NOW</span></span></div>
 <h1>Driver navigation</h1>
 <p class="sub">Free routing (OSRM + OpenStreetMap). Live GPS speed, ETA, distance left, speed-limit and camera alerts where OpenStreetMap has the data. <b>Always obey the actual signs and limits on the road</b> — map data can be incomplete or out of date, and you are responsible for your driving.</p>
 </div></header>
@@ -2194,6 +2450,7 @@ def contract_html(job: Optional[dict[str, Any]] = None) -> str:
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — Client–Operator Recovery Contract</title>
+{ICON_LINKS}
 <style>
 :root{{--ink:#14202e;--mut:#5a6b7c;--line:#dbe3ec;--amber:#f5a623;--navy:#0f2a44}}
 *{{box-sizing:border-box}}body{{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:#f6f8fb}}
@@ -2211,7 +2468,7 @@ a{{color:#0b5cad}}.small{{font-size:12.5px;color:var(--mut);line-height:1.5}}
 .print{{display:inline-block;margin:14px 0;padding:12px 18px;background:var(--navy);color:#fff;border-radius:10px;font-weight:700;text-decoration:none}}
 @media print{{body{{background:#fff}}header{{background:#fff;color:#000}}.sub{{color:#333}}.card{{border:0}}.print{{display:none}}}}
 </style></head><body>
-<header><div class="wrap"><div class="brand">RESCUE NOW</div>
+<header><div class="wrap"><div style="display:flex;align-items:center;gap:10px">{LOGO_SVG}<span class="brand">RESCUE NOW</span></div>
 <h1>Client–Operator Recovery Contract</h1>
 <p class="sub">This contract is between the client and the independent operator. Rescue Now only provides the booking technology — it is not a party to this contract.</p>
 </div></header>
@@ -2282,6 +2539,7 @@ CONTRACT_ACCEPT_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — Operator: accept job contract</title>
+__RN_ICON_LINKS__
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#14202e;background:#f6f8fb}
 .wrap{max-width:560px;margin:0 auto;padding:20px 16px 44px}
@@ -2292,6 +2550,7 @@ label{display:block;font-weight:700;margin:14px 0 5px}input{width:100%;padding:1
 .ok{display:none;background:#e8f7ee;border:1px solid #a8dcbc;border-radius:10px;padding:14px;margin-top:14px}
 .small{font-size:13px;color:#5a6b7c;line-height:1.5}a{color:#0b5cad}
 </style></head><body><div class="wrap"><div class="card">
+<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">__RN_LOGO__<span style="font-weight:800;letter-spacing:.14em;font-size:13px;color:#0f2a44">RESCUE NOW</span></div>
 <h1 style="font-size:24px;margin:0 0 6px">Accept this job&rsquo;s contract</h1>
 <p class="small">Operators: e-sign the <a href="/contract" target="_blank">Client–Operator Recovery Contract</a> for the job dispatch gave you. The contract is between you and the client; Rescue Now is booking technology only.</p>
 <label>Job reference (e.g. RNJ-ABC123)</label><input id="jobref" placeholder="RNJ-XXXXXX">
@@ -2326,6 +2585,7 @@ TERMS_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — Terms: who is responsible for what</title>
+__RN_ICON_LINKS__
 <style>
 :root{--ink:#14202e;--mut:#5a6b7c;--line:#dbe3ec;--amber:#f5a623;--navy:#0f2a44}
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:#f6f8fb}
@@ -2339,7 +2599,7 @@ p,li{line-height:1.6;font-size:15px}ul{padding-left:20px;margin:6px 0}
 .key{background:#fff7e0;border:1px solid #f0d48a;border-radius:10px;padding:12px 14px}
 a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 </style></head><body>
-<header><div class="wrap"><div class="brand">RESCUE NOW</div>
+<header><div class="wrap"><div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE NOW</span></div>
 <h1>Terms — who is responsible for what</h1>
 <p class="sub">Rescue Now is the booking technology. The recovery itself is between you and the independent operator.</p>
 </div></header>
@@ -2393,6 +2653,17 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 <p class="small">Rescue Now · UK-wide · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
 </div></div></main></body></html>
 """
+
+
+
+# Inject logo + icon links into every static page.
+for _page in ("RESCUE_REQUEST_PAGE_HTML", "OPERATOR_SIGNUP_HTML",
+              "OPERATOR_DOCUMENTS_HTML", "HOME_HTML", "NAVIGATE_HTML",
+              "CONTRACT_ACCEPT_HTML", "TERMS_HTML"):
+    globals()[_page] = (globals()[_page]
+                        .replace("__RN_LOGO__", LOGO_SVG)
+                        .replace("__RN_ICON_LINKS__", ICON_LINKS))
+del _page
 
 
 def create_app(store: Any = None) -> FastAPI:
@@ -2582,6 +2853,27 @@ def create_app(store: Any = None) -> FastAPI:
     def home_page() -> Any:
         from fastapi.responses import HTMLResponse
         return HTMLResponse(HOME_HTML)
+
+
+    @app.get("/favicon.svg", tags=["health"], include_in_schema=False)
+    @app.get("/logo.svg", tags=["health"], include_in_schema=False)
+    def favicon_svg() -> Any:
+        from fastapi.responses import Response
+        return Response(FAVICON_SVG, media_type="image/svg+xml",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/favicon.ico", tags=["health"], include_in_schema=False)
+    def favicon_ico() -> Any:
+        from fastapi.responses import Response
+        return Response(base64.b64decode(FAVICON_PNG_B64), media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/apple-touch-icon.png", tags=["health"], include_in_schema=False)
+    def apple_touch_icon() -> Any:
+        from fastapi.responses import Response
+        return Response(base64.b64decode(APPLE_TOUCH_ICON_PNG_B64),
+                        media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=604800"})
 
     @app.get("/terms", tags=["health"], include_in_schema=False)
     def terms_page() -> Any:
