@@ -655,3 +655,24 @@ def test_operator_pages_bare_legal_minimum(client):
     assert "planned moves" in html and "operator licence" in html
     docs = client.get("/operator-documents").text
     assert "legal minimum" in docs
+
+
+def test_terms_page_liability_and_taxes(client):
+    r = client.get("/terms")
+    assert r.status_code == 200
+    html = r.text
+    for marker in ("booking, introduction and dispatch platform only",
+                   "directly between the customer and the operator",
+                   "their own taxes", "income tax, National Insurance, VAT",
+                   "75% to the operator, 25% platform fee",
+                   "£90 minimum", "£65 minimum",
+                   "between the customer and the operator directly",
+                   "maximum extent permitted by law",
+                   "death or personal injury caused by negligence"):
+        assert marker in html, marker
+    # acceptance checkboxes link the terms on both flows
+    assert '/terms' in client.get("/request-rescue").text
+    assert "my own taxes" in client.get("/operator-signup").text
+    home = client.get("/", headers={"Accept": "text/html"}).text
+    assert "Who is liable if my vehicle is damaged?" in home
+    assert "Who pays tax on a job?" in home

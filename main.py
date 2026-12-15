@@ -1298,7 +1298,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
     <div><b>Fixed</b><span>price agreed before we dispatch — no surprises</span></div>
   </div>
   <div class="assure"><b>Honest description, honest price.</b> Your price is based on the vehicle condition you describe below. If the vehicle differs materially on arrival we may re-quote; if the job cannot proceed because of misdescription, incorrect location or no-show, the attendance fee applies (£90 emergency / £65 planned). A card pre-authorisation for that amount is taken when dispatch confirms your booking — it counts toward your job price.</div>
-  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>How Rescue Now works:</b> we are a booking and dispatch platform. Your recovery contract is with the independent operator who attends, and that operator is responsible for the recovery work and any damage arising from it. Rescue Now is not liable for disputes between customers and operators; we help by keeping the booking record, price agreement and arrival photos, and passing messages between you.</div>
+  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>How Rescue Now works:</b> we are a booking and dispatch platform. Your recovery contract is with the independent operator who attends, and that operator is responsible for the recovery work and any damage arising from it. Rescue Now is not liable for damage, delays, disputes or either side's taxes; we help by keeping the booking record, price agreement and arrival photos, and passing messages between you.</div>
 </div></header>
 <main><div class="wrap">
 <form id="f" novalidate>
@@ -1346,7 +1346,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <label for="name">Full name *</label><input id="name" autocomplete="name" required>
   <label for="phone">Mobile *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
   <label for="email">Email</label><input id="email" type="email" autocomplete="email">
-  <label style="font-weight:400"><input type="checkbox" id="consent" style="width:auto"> I agree Rescue Now can contact me about this request and I accept the pricing and attendance-fee terms above. *</label>
+  <label style="font-weight:400"><input type="checkbox" id="consent" style="width:auto"> I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: Rescue Now is a booking platform only, my recovery contract is with the independent operator who attends, and damage or disputes are between me and that operator. I also agree Rescue Now can contact me about this request and I accept the pricing and attendance-fee terms above. *</label>
   <input class="hp" id="website" tabindex="-1" autocomplete="off">
   <button class="go" type="submit" id="go">Request my rescue</button>
   <div class="err" id="err"></div>
@@ -1469,7 +1469,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <div><b>£48.75</b><span>minimum planned job pays you £48.75 (75% of £65)</span></div>
   </div>
   <div class="assure"><b>You won't drive out for nothing.</b> If a customer misdescribes the vehicle and the job can't be done, you still get the attendance payment — <b>£67.50 to you</b> on emergency jobs (£48.75 planned) — backed by the customer's card pre-authorisation. Just send arrival photos showing the real condition.</div>
-  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>Independent operators:</b> you work as your own business — the recovery contract is between you and the customer, and you are responsible for the work and your insurance. Rescue Now provides bookings, fixed pricing and dispatch records; it is not liable for disputes between operators and customers, and the standard 75/25 split applies to every charge (jobs, cancellations and attendance fees alike) so the platform never subsidises a job.</div>
+  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>Independent operators:</b> you work as your own business — the recovery contract is between you and the customer, and you are responsible for the work, your insurance, any damage or disputes, and your own taxes (income tax, NI, VAT) on your 75%. Rescue Now provides bookings, fixed pricing and dispatch records; it is not liable for disputes between operators and customers, and the standard 75/25 split applies to every charge (jobs, cancellations and attendance fees alike) so the platform never subsidises a job.</div>
 </div></header>
 <main><div class="wrap">
   <div class="steps"><span><b>Step 1</b> — register here (2 min)</span><span><b>Step 2</b> — Mario messages you for licence + insurance photos</span></div>
@@ -1530,7 +1530,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <p class="hint">No documents, no dispatch — Mario checks your licence and insurance photos before your first job. That's what keeps the work legit for everyone.</p>
     <label for="invite">Invite code (only if Mario gave you one)</label><input id="invite" autocomplete="off">
     <input class="hp" id="website" tabindex="-1" autocomplete="off" aria-hidden="true">
-    <div class="consent"><input type="checkbox" id="consent"><span>I'm happy for Rescue Now to store these details and contact me about operator work. I understand I won't be dispatched until my documents are verified. *</span></div>
+    <div class="consent"><input type="checkbox" id="consent"><span>I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: I am an independent operator, the recovery contract is between me and the customer, and I alone am responsible for my work, insurance, licences, damage, disputes and my own taxes (income tax, NI, VAT) on the 75% I am paid. I'm happy for Rescue Now to store these details and contact me about operator work, and I understand I won't be dispatched until my documents are verified. *</span></div>
     <div class="err" id="err"></div>
     <button id="go" type="submit">Register as an operator</button>
   </form>
@@ -1542,7 +1542,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <ol id="next" style="margin:0;padding-left:20px"></ol>
     <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
   </section>
-  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly.</p>
+  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a></p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
@@ -1795,9 +1795,11 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes.</p></details>
 <details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the attendance fee applies (£90 emergency / £65 planned).</p></details>
 <details><summary>Where do you cover?</summary><p>Launching Slough &amp; Berkshire. Use the coverage checker; outside the patch, ask and we'll say honestly if we can help.</p></details>
+<details><summary>Who is liable if my vehicle is damaged?</summary><p>The independent operator who attends — your recovery contract is with them, and damage or disputes are between you and that operator (and their insurer). Rescue Now is booking technology only; we can pass messages and share the booking record, but we are not liable for the job. See our <a href="/terms">terms</a>.</p></details>
+<details><summary>Who pays tax on a job?</summary><p>Each side pays its own. Operators keep 75% of every charge and are solely responsible for their income tax, National Insurance and VAT. Customers are responsible for any tax or charge that is legally theirs.</p></details>
 <details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
 </div></section>
-<p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. In a genuine emergency call 999 first.</p>
+<p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. Damage, disputes and taxes sit with the customer and operator — see our <a href="/terms">terms</a>. In a genuine emergency call 999 first.</p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
@@ -1842,6 +1844,75 @@ function earn(){$("oj").textContent=$("ojr").value;const w=+$("ojr").value*+$("o
  $("oout").innerHTML="You keep <b class='big'>£"+w.toFixed(0)+"/week</b><br>≈ £"+(w*52).toLocaleString()+"/year at that rate, before your costs.";}
 $("ojr").oninput=earn;$("op").oninput=earn;earn();
 </script></body></html>
+"""
+
+TERMS_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — Terms: who is responsible for what</title>
+<style>
+:root{--ink:#14202e;--mut:#5a6b7c;--line:#dbe3ec;--amber:#f5a623;--navy:#0f2a44}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:#f6f8fb}
+.wrap{max-width:760px;margin:0 auto;padding:0 16px}
+header{background:var(--navy);color:#fff;padding:26px 0 20px}
+.brand{font-weight:800;letter-spacing:.14em;font-size:13px;color:var(--amber)}
+h1{font-size:28px;margin:8px 0 6px;line-height:1.15}.sub{color:#c7d5e4;line-height:1.5;margin:0}
+main{padding:18px 0 44px}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+h2{font-size:17px;margin:22px 0 6px}h2:first-child{margin-top:0}
+p,li{line-height:1.6;font-size:15px}ul{padding-left:20px;margin:6px 0}
+.key{background:#fff7e0;border:1px solid #f0d48a;border-radius:10px;padding:12px 14px}
+a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
+</style></head><body>
+<header><div class="wrap"><div class="brand">RESCUE NOW</div>
+<h1>Terms — who is responsible for what</h1>
+<p class="sub">Plain English. Rescue Now is the booking technology. The recovery itself is between you and the independent operator.</p>
+</div></header>
+<main><div class="wrap"><div class="card">
+
+<h2>1. What Rescue Now is — and is not</h2>
+<p class="key"><b>Rescue Now is a booking, introduction and dispatch platform only.</b> We provide the technology that takes your request, prices it from our published tariffs, and introduces you to an independent recovery operator. We do not own recovery trucks, we do not employ the operators, we are not a recovery operator, and we are not breakdown-cover insurance.</p>
+<p>The contract for the recovery work itself is made <b>directly between the customer and the operator who attends</b>. Rescue Now is not a party to that contract.</p>
+
+<h2>2. The operator is responsible for the job</h2>
+<p>Each operator is an independent business (sole trader or company), not our employee, worker, agent or partner. The operator alone is responsible for:</p>
+<ul>
+<li>the recovery work, driving, loading, securing, transport and unloading;</li>
+<li>any damage to your vehicle, other property, or injury caused by their work or driving — claims go to the operator and their insurer;</li>
+<li>their own motor insurance (including hire-and-reward cover), driving licence, vehicle roadworthiness, MOT, tax and any operator licence their work needs;</li>
+<li>their conduct, timescales, equipment and compliance with the law;</li>
+<li><b>their own taxes</b> — income tax, National Insurance, VAT and any other tax or levy on what they earn. Operators are paid 75% of each charge; the remaining 25% is our platform fee. Nothing we pay an operator is wages, and we do not deduct or account for their tax.</li>
+</ul>
+
+<h2>3. The customer is responsible for their side</h2>
+<ul>
+<li>Giving an accurate description and photo of the vehicle, its condition, location and access. If the vehicle differs materially on arrival, the operator may re-quote, and the attendance fee applies if the job cannot proceed (£90 emergency / £65 planned).</li>
+<li>Having the right to move the vehicle (you own it or the owner has authorised you), having keys available where stated, and being reachable and present where required.</li>
+<li>Paying the agreed price and any cancellation fee once the operator is en route (£25 emergency / £20 planned).</li>
+<li>Any taxes, charges or fees that are yours by law (for example charges at the destination, or tax on any amount you reclaim).</li>
+<li>Removing valuables and personal items; neither the operator nor Rescue Now is responsible for items left in the vehicle unless the operator agrees otherwise in writing.</li>
+</ul>
+
+<h2>4. Prices and the 75/25 split</h2>
+<p>Published tariffs, first 5 miles included: <b>emergency £75 base, £90 minimum</b> fare, +25% out of hours; <b>planned movement £55 base, £65 minimum</b> fare, +15% out of hours; then per mile by vehicle type, with a cheaper long rate after 30 miles. Every charge — job price, cancellation and attendance fees — is split <b>75% to the operator, 25% platform fee</b>. The platform never subsidises a job, and no operator is guaranteed any volume of work.</p>
+
+<h2>5. Damage, disputes and conflicts — between customer and operator</h2>
+<p>Any dispute or conflict about the recovery — damage, delay, quality, conduct, or anything that happened during the job — is <b>between the customer and the operator directly</b>. Rescue Now is not liable for it and does not decide it. As a courtesy we may pass messages and share the booking record, agreed price and photos we hold, but doing so does not make us a party to the dispute or liable for its outcome.</p>
+
+<h2>6. Our liability — kept to the lawful minimum</h2>
+<p>To the maximum extent permitted by law, Rescue Now is not liable for: damage to any vehicle or property; delay or failure to attend; loss of use, hire costs, missed appointments or any indirect or consequential loss; the acts or omissions of any operator or customer; or any tax, fine, penalty or expense that belongs to the operator or the customer. Where we are liable despite this clause, our total liability is limited to the platform fee we actually received for the booking in question.</p>
+<p>Nothing in these terms excludes or limits liability that cannot legally be excluded — including death or personal injury caused by negligence, fraud or fraudulent misrepresentation, or your statutory rights as a consumer. If any part of these terms is unenforceable, the rest still applies.</p>
+
+<h2>7. Taxes</h2>
+<p>Each side pays its own taxes. Operators are solely responsible for declaring and paying tax on their earnings (income tax, National Insurance and VAT where applicable). Customers are responsible for any tax or charge that is legally theirs. Rescue Now accounts only for tax on its own platform fee.</p>
+
+<h2>8. Safety and legality</h2>
+<p>In a genuine emergency, or anywhere unsafe, call 999 first. Operators must only accept work they are licensed and insured to do; planned movements of vehicles that are not broken down can require an operator licence for trucks over 3,500kg, and operators must decline work they are not legal for. No operator is dispatched until their licence and hire-and-reward insurance have been checked and approved — that check is for platform standards and does not make Rescue Now responsible for the operator&rsquo;s work.</p>
+
+<h2>9. Accepting these terms</h2>
+<p>By ticking the acceptance box on the rescue request or operator sign-up, you accept these terms. If you do not accept them, do not use the platform. We may update these terms; the version on this page when you book or sign up is the one that applies to that booking or sign-up.</p>
+
+<p class="small">Rescue Now · Slough &amp; Berkshire launch patch · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
+</div></div></main></body></html>
 """
 
 
@@ -2006,6 +2077,12 @@ def create_app(store: Any = None) -> FastAPI:
     def home_page() -> Any:
         from fastapi.responses import HTMLResponse
         return HTMLResponse(HOME_HTML)
+
+    @app.get("/terms", tags=["health"], include_in_schema=False)
+    def terms_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(TERMS_HTML)
 
     @app.get("/auth-check", tags=["health"])
     def auth_check(request: Request) -> dict[str, Any]:
