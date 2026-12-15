@@ -553,3 +553,20 @@ def test_document_upload_flow(client):
     assert admin.json()["documents"][0]["doc_type"] == "driving_licence"
     page = client.get("/operator-documents")
     assert page.status_code == 200 and "Upload your documents" in page.text
+
+
+def test_home_page_tabs_and_tools(client):
+    page = client.get("/app")
+    assert page.status_code == 200
+    for marker in ("Instant fixed-price quote", "Coverage checker", "Payload checker",
+                   "Operator earnings calculator", "Broken down? Do this first",
+                   "Slough", "/request-rescue", "/operator-signup"):
+        assert marker in page.text, marker
+    assert "UK-wide" not in page.text and "nationwide" not in page.text.lower()
+
+
+def test_root_html_for_browsers_json_for_api(client):
+    html = client.get("/", headers={"Accept": "text/html"})
+    assert html.status_code == 200 and "RESCUE" in html.text
+    api = client.get("/")
+    assert api.json()["status"] == "ok"

@@ -1518,6 +1518,172 @@ refresh();
 # App factory
 # --------------------------------------------------------------------------
 
+HOME_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — fixed-price vehicle rescue, Slough & Berkshire</title>
+<meta name="description" content="Instant fixed-price vehicle rescue and planned movements in Slough & Berkshire. No membership. Quote, coverage, payload and breakdown tools.">
+<style>
+:root{--ink:#101c2a;--accent:#e8590c;--accent2:#ffb37a;--line:#d8dee6;--mut:#5a6a7a;--bg:#f4f6f9;--ok:#137333}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+header{background:linear-gradient(160deg,#101c2a,#1e344d);color:#fff;padding:22px 16px 18px}
+.wrap{max-width:760px;margin:0 auto}
+.brand{font-weight:800;letter-spacing:.08em}.brand span{color:var(--accent2)}
+h1{font-size:30px;line-height:1.12;margin:10px 0 8px}.sub{color:#c7d2df;line-height:1.5;margin:0 0 14px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.stats div{background:#ffffff14;border-radius:10px;padding:10px}
+.stats b{display:block;font-size:19px;color:var(--accent2)}.stats span{font-size:11.5px;color:#c7d2df;line-height:1.3}
+.cta{display:flex;gap:8px;margin-top:14px}.cta a{flex:1;text-align:center;padding:14px;border-radius:10px;font-weight:700;text-decoration:none}
+.cta .go{background:var(--accent);color:#fff}.cta .alt{background:#fff;color:var(--ink)}
+nav.tabs{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--line);display:flex;overflow-x:auto;z-index:5}
+nav.tabs button{flex:1;min-width:92px;padding:13px 6px;border:0;background:none;font-size:14px;font-weight:600;color:var(--mut);cursor:pointer;border-bottom:3px solid transparent}
+nav.tabs button.on{color:var(--accent);border-bottom-color:var(--accent)}
+main{padding:16px 16px 44px}.panel{display:none}.panel.on{display:block}
+.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px}
+.card h2{font-size:18px;margin:0 0 6px}.card p{color:var(--mut);line-height:1.5;font-size:14.5px}
+label{display:block;font-size:13.5px;font-weight:600;margin:12px 0 4px}
+input,select{width:100%;padding:11px;border:1px solid var(--line);border-radius:9px;font-size:16px;background:#fff}
+input[type=range]{padding:0}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.out{background:#f0f6ff;border:1px solid #c9dcf5;border-radius:10px;padding:12px 14px;margin-top:14px;font-size:15px;line-height:1.55}
+.out b.big{font-size:26px}.out table{width:100%;border-collapse:collapse;font-size:14px}
+.out td{padding:3px 0}.out td:last-child{text-align:right;font-weight:600}
+button.act{width:100%;padding:13px;margin-top:14px;border:0;border-radius:10px;background:var(--ink);color:#fff;font-size:15px;font-weight:700;cursor:pointer}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.tile{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px;text-decoration:none;color:var(--ink)}
+.tile b{display:block;margin-bottom:4px}.tile span{font-size:13px;color:var(--mut);line-height:1.4}
+details{border-bottom:1px solid var(--line);padding:10px 0}summary{font-weight:600;cursor:pointer}
+details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;align-items:flex-start;margin:10px 0}
+.check input{width:auto;margin-top:3px}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
+@media(max-width:560px){.stats{grid-template-columns:1fr 1fr}h1{font-size:26px}}
+</style></head><body>
+<header><div class="wrap">
+<div class="brand">RESCUE <span>NOW</span></div>
+<h1>Broken down in Slough or Berkshire? Fixed price. No membership.</h1>
+<p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. Launching in Slough &amp; Berkshire — we never claim coverage we don't have.</p>
+<div class="stats">
+<div><b>£65</b><span>base, first 5 miles included</span></div>
+<div><b>£75</b><span>minimum fare, most local jobs</span></div>
+<div><b>Fixed</b><span>price before dispatch, no bidding</span></div>
+<div><b>80%</b><span>of every job to the operator</span></div>
+</div>
+<div class="cta"><a class="go" href="/request-rescue">Request rescue</a><a class="alt" href="/operator-signup">Drive with us</a></div>
+</div></header>
+<nav class="tabs" role="tablist">
+<button class="on" data-t="quote">Quote</button><button data-t="coverage">Coverage</button>
+<button data-t="tools">Driver tools</button><button data-t="operators">Operators</button><button data-t="help">Help</button>
+</nav>
+<main><div class="wrap">
+
+<section class="panel on" id="p-quote">
+<div class="card"><h2>Instant fixed-price quote</h2>
+<p>Same pricing engine dispatch uses. £65 base including 5 miles, then per-mile by vehicle, cheaper long rate after 30 miles, +25% out of hours (20:00–06:00), £75 minimum.</p>
+<label>Vehicle</label><select id="qv"><option value="car">Car — £2.20/mile</option>
+<option value="suv_4x4">SUV / 4x4 — £2.60/mile</option><option value="van">Van — £2.90/mile</option>
+<option value="motorcycle">Motorcycle — £1.80/mile</option><option value="motorhome_large">Motorhome / large — £3.40/mile</option></select>
+<label>Distance: <span id="qmiles">12</span> miles</label>
+<input type="range" id="qm" min="1" max="150" value="12">
+<div class="out" id="qout">Calculating…</div>
+<button class="act" onclick="location.href='/request-rescue'">Book at this price →</button>
+<p class="small">Dispatch confirms exact distance before sending an operator. Misdescription/no-show attendance fee £75; cancellation £25 once en route.</p></div>
+<div class="grid">
+<a class="tile" href="/request-rescue"><b>Emergency rescue</b><span>Breakdown, no-start, accident damage.</span></a>
+<a class="tile" href="/request-rescue"><b>Planned movement</b><span>Auction, garage, buyer, non-runner moves.</span></a>
+</div></section>
+
+<section class="panel" id="p-coverage">
+<div class="card"><h2>Coverage checker</h2>
+<p>Launch patch is Slough &amp; Berkshire. Enter a pickup postcode area to see where you stand — honestly.</p>
+<label>Pickup postcode</label><input id="pc" placeholder="e.g. SL2 5HG" autocomplete="postal-code">
+<button class="act" id="pcbtn">Check coverage</button><div class="out" id="pcout" style="display:none"></div></div>
+<div class="card"><h2>How it works</h2><p>1. Quote instantly. 2. Request with honest triage answers. 3. Dispatch confirms price and operator. 4. Operator attends — your contract is with that independent operator; Rescue Now keeps the booking, price and photo record.</p></div>
+</section>
+
+<section class="panel" id="p-tools">
+<div class="card check"><h2>Broken down? Do this first</h2>
+<label><input type="checkbox"> Hazards on, wheels straight, handbrake on</label>
+<label><input type="checkbox"> Everyone out, behind the barrier / well off the road</label>
+<label><input type="checkbox"> Triangle 45m back if safe (not on motorway)</label>
+<label><input type="checkbox"> Note your exact location: road, direction, nearest junction/landmark</label>
+<label><input type="checkbox"> Unsafe or motorway live lane? Call 999 first</label>
+<label><input type="checkbox"> Then request rescue with honest triage answers</label></div>
+<div class="card"><h2>Payload checker</h2><p>Can a 3.5t recovery truck legally carry your vehicle?</p>
+<div class="row"><div><label>Truck max (kg)</label><input id="gvw" type="number" value="3500"></div>
+<div><label>Truck empty (kg)</label><input id="kerb" type="number" value="2160"></div></div>
+<label>Your vehicle weight (kg)</label><input id="vw" type="number" placeholder="e.g. 1450">
+<div class="out" id="payout">Enter your vehicle weight.</div></div>
+<div class="card"><h2>MOT / tax reminder</h2><p>Save a date on this device; we'll show days left whenever you return.</p>
+<label>MOT due</label><input id="mot" type="date"><div class="out" id="motout"></div></div>
+<div class="card"><h2>Trip fuel cost</h2>
+<div class="row"><div><label>Miles</label><input id="fm" type="number" value="100"></div>
+<div><label>MPG</label><input id="fmpg" type="number" value="40"></div></div>
+<label>Fuel £/litre</label><input id="fp" type="number" step="0.01" value="1.45">
+<div class="out" id="fout"></div></div>
+</section>
+
+<section class="panel" id="p-operators">
+<div class="card"><h2>Operator earnings calculator</h2>
+<p>80% of every charge — jobs, cancellations and attendance fees. Paid weekly. No subsidies, no surprises.</p>
+<label>Jobs per week: <span id="oj">8</span></label><input type="range" id="ojr" min="1" max="40" value="8">
+<label>Average job price £</label><input id="op" type="number" value="110">
+<div class="out" id="oout"></div>
+<button class="act" onclick="location.href='/operator-signup'">Register as an operator →</button>
+<p class="small">No operator is dispatchable until licence and hire-and-reward insurance are verified and approved. Already registered? <a href="/operator-documents">Upload documents</a>.</p></div>
+</section>
+
+<section class="panel" id="p-help">
+<div class="card"><h2>Questions, answered straight</h2>
+<details><summary>Is this breakdown-cover insurance?</summary><p>No. Rescue Now is a booking and dispatch platform, pay-per-job, no membership. The attending independent operator is responsible for the recovery work.</p></details>
+<details><summary>Why is the price fixed?</summary><p>Published tariff: £65 base incl. 5 miles, per-mile by vehicle, long rate after 30 miles, +25% 20:00–06:00, £75 minimum. No bidding, no waiting for quotes.</p></details>
+<details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the £75 attendance fee applies.</p></details>
+<details><summary>Where do you cover?</summary><p>Launching Slough &amp; Berkshire. Use the coverage checker; outside the patch, ask and we'll say honestly if we can help.</p></details>
+<details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
+</div></section>
+<p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. In a genuine emergency call 999 first.</p>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+document.querySelectorAll("nav.tabs button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll("nav.tabs button").forEach(x=>x.classList.toggle("on",x===b));
+ document.querySelectorAll(".panel").forEach(p=>p.classList.toggle("on",p.id==="p-"+b.dataset.t));});
+const gbp=p=>"£"+(p/100).toFixed(2);
+async function quote(){const m=+$("qm").value;$("qmiles").textContent=m;
+ const r=await fetch("/quotes",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({vehicle_class:$("qv").value,distance_miles:m})});
+ if(!r.ok){$("qout").textContent="Quote unavailable — try the request form.";return}
+ const q=(await r.json()).quote;
+ $("qout").innerHTML='<b class="big">'+gbp(q.total_pence)+'</b> fixed price<table>'+
+ '<tr><td>Base (first 5 miles)</td><td>'+gbp(q.base_fee_pence)+'</td></tr>'+
+ '<tr><td>Mileage ('+q.charged_miles+' charged miles)</td><td>'+gbp(q.mileage_pence)+'</td></tr>'+
+ (q.uplift_pence?'<tr><td>Out-of-hours +25%</td><td>'+gbp(q.uplift_pence)+'</td></tr>':'')+
+ (q.extras_pence?'<tr><td>Minimum-fare adjustment</td><td>'+gbp(q.extras_pence)+'</td></tr>':'')+
+ '<tr><td>Cancellation once en route</td><td>'+gbp(q.cancellation_fee_pence)+'</td></tr></table>';}
+$("qm").oninput=quote;$("qv").onchange=quote;quote();
+$("pcbtn").onclick=()=>{const pc=$("pc").value.trim().toUpperCase();const area=(pc.match(/^[A-Z]+/)||[""])[0];
+ const core=["SL","RG"],near=["HP","UB","TW","GU","KT","OX","WD","HA"];
+ $("pcout").style.display="block";
+ $("pcout").innerHTML=core.includes(area)?"<b style='color:var(--ok)'>In our launch patch.</b> Request now and dispatch will confirm."
+ :near.includes(area)?"<b>Just outside the launch patch.</b> Send a request — if an approved operator can cover it, dispatch confirms price first. No promise until then."
+ :"<b>Outside current coverage.</b> We're launching Slough & Berkshire first and won't pretend otherwise. Planned long-distance moves: ask via the request form.";};
+function payload(){const cap=+$("gvw").value-+$("kerb").value,v=+$("vw").value;
+ $("payout").innerHTML=!v?"Payload available: <b>"+cap+" kg</b>. Enter your vehicle weight."
+ :v<=cap?"<b style='color:var(--ok)'>Fits.</b> "+v+" kg within "+cap+" kg payload ("+(cap-v)+" kg spare)."
+ :"<b style='color:#b3261e'>Overweight.</b> "+v+" kg exceeds "+cap+" kg payload by "+(v-cap)+" kg — needs a bigger truck.";}
+["gvw","kerb","vw"].forEach(id=>$(id).oninput=payload);payload();
+const mot=$("mot");mot.value=localStorage.getItem("rn_mot")||"";
+function motOut(){if(!mot.value){$("motout").textContent="No date saved yet.";return}
+ localStorage.setItem("rn_mot",mot.value);
+ const d=Math.ceil((new Date(mot.value)-new Date())/864e5);
+ $("motout").innerHTML=d<0?"<b style='color:#b3261e'>MOT expired "+(-d)+" days ago.</b>"
+ :"<b>"+d+" days</b> until MOT due ("+mot.value+").";}
+mot.onchange=motOut;motOut();
+function fuel(){const l=(+$("fm").value/+$("fmpg").value)*4.54609;
+ $("fout").innerHTML="Fuel needed <b>"+l.toFixed(1)+" litres</b> ≈ <b>£"+(l*+$("fp").value).toFixed(2)+"</b>";}
+["fm","fmpg","fp"].forEach(id=>$(id).oninput=fuel);fuel();
+function earn(){$("oj").textContent=$("ojr").value;const w=+$("ojr").value*+$("op").value*0.8;
+ $("oout").innerHTML="You keep <b class='big'>£"+w.toFixed(0)+"/week</b><br>≈ £"+(w*52).toLocaleString()+"/year at that rate, before your costs.";}
+$("ojr").oninput=earn;$("op").oninput=earn;earn();
+</script></body></html>
+"""
+
+
 def create_app(store: Any = None) -> FastAPI:
     app = FastAPI(title="Rescue Now API", version="1.5.0")
     store = store or build_store()
@@ -1658,15 +1824,24 @@ def create_app(store: Any = None) -> FastAPI:
 
     # -- health & pricing ----------------------------------------------------
     @app.get("/", tags=["health"])
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> Any:
+        # Browsers get the customer home; monitors/API clients get JSON.
+        if "text/html" in request.headers.get("accept", ""):
+            from fastapi.responses import HTMLResponse
+            return HTMLResponse(HOME_HTML)
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.4.1",
+            "version": "1.6.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
             "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents"],
         }
+
+    @app.get("/app", tags=["health"])
+    def home_page() -> Any:
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse(HOME_HTML)
 
     @app.get("/auth-check", tags=["health"])
     def auth_check(request: Request) -> dict[str, Any]:
