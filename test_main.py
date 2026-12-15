@@ -842,3 +842,13 @@ def test_logo_and_icons(client):
     apple = client.get("/apple-touch-icon.png")
     assert apple.status_code == 200 and apple.content[:8] == b"\x89PNG\r\n\x1a\n"
     assert len(apple.content) > 5000
+
+
+def test_contact_and_social_links(client):
+    for path in ("/app", "/request-rescue", "/operator-signup",
+                 "/terms", "/contract"):
+        page = client.get(path)
+        assert page.status_code == 200, path
+        assert "mailto:rescuenowuk@outlook.com" in page.text, path
+        assert "instagram.com/rescuenowuk" in page.text, path
+        assert "facebook.com/profile.php?id=61597316173367" in page.text, path

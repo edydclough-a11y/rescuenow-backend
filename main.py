@@ -1623,6 +1623,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <button class="go" type="submit" id="go">Request my rescue</button>
   <div class="err" id="err"></div>
   <p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. The operator who attends is an independent business responsible for the work; Rescue Now's role is booking, pricing and dispatch records. In a genuine emergency on a motorway or anywhere unsafe, call 999 first, then request us from a safe place.</p>
+  <p class="small">Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
 </form>
 <div class="ok" id="ok"></div>
 </div></main>
@@ -1817,7 +1818,7 @@ __RN_ICON_LINKS__
     <ol id="next" style="margin:0;padding-left:20px"></ol>
     <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
   </section>
-  <p class="foot">Rescue Now · UK-wide operator network building · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a> · <a href="/contract">Client–Operator Contract</a></p>
+  <p class="foot">Rescue Now · UK-wide operator network building · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a> · <a href="/contract">Client–Operator Contract</a><br>Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
 </div></main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -2096,6 +2097,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
 </div></section>
 <p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. Damage, disputes and taxes sit with the customer and operator — see our <a href="/terms">terms</a> and the <a href="/contract">client–operator contract</a> both sides e-sign. In a genuine emergency call 999 first.</p>
+<p class="small">Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
@@ -2530,7 +2532,7 @@ a{{color:#0b5cad}}.small{{font-size:12.5px;color:var(--mut);line-height:1.5}}
 {sig_line("Client", client_sig)}
 {sig_line("Operator", op_sig)}
 <a class="print" href="#" onclick="window.print();return false">Print / save as PDF</a>
-<p class="small">Rescue Now · booking technology only · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a> · <a href="/contract/accept">Operator: accept a job contract</a> · <a href="/terms">Platform terms</a></p>
+<p class="small">Rescue Now · booking technology only · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a> · <a href="/contract/accept">Operator: accept a job contract</a> · <a href="/terms">Platform terms</a><br>Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
 </div></div></main></body></html>
 """
 
@@ -2650,7 +2652,7 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 <h2>10. Accepting these terms</h2>
 <p>By ticking the acceptance box on the rescue request or operator sign-up, you accept these terms. If you do not accept them, do not use the platform. We may update these terms; the version on this page when you book or sign up is the one that applies to that booking or sign-up.</p>
 
-<p class="small">Rescue Now · UK-wide · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
+<p class="small">Rescue Now · UK-wide · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a><br>Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
 </div></div></main></body></html>
 """
 
