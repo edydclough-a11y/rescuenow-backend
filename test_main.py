@@ -610,3 +610,28 @@ def test_rescue_request_photo_mandatory(client):
     for marker in ("Photo of your vehicle — required", "Describe my vehicle from photo",
                    "photo_count", "capture=\"environment\""):
         assert marker in page.text, marker
+
+
+def test_photo_describe_model_fallback_on_404(client, monkeypatch):
+    import httpx as _httpx
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    calls = []
+    good = {"candidates": [{"content": {"parts": [{"text": _main.json.dumps({
+        "vehicle_identification": "Red van", "registration_visible": None,
+        "damage_description": "", "event_description": "Car park",
+        "safety_notes": "", "suggested_description": "Red van in a car park.",
+        "confidence": "medium", "uncertainties": []})}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(url)
+        req = _httpx.Request("POST", url)
+        if "gemini-2.5-flash" in url:
+            return _httpx.Response(404, request=req, json={"error": {"message": "not found"}})
+        return _httpx.Response(200, request=req, json=good)
+
+    monkeypatch.setattr(_httpx, "post", fake_post)
+    r = client.post("/api/v1/photo-describe", json={"photos": [_PHOTO]})
+    assert r.status_code == 200, r.text
+    assert r.json()["suggested_description"] == "Red van in a car park."
+    assert "gemini-2.5-flash" in calls[0] and "gemini-2.0-flash" in calls[1]

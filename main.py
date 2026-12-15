@@ -1184,23 +1184,39 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
     for ph in photos:
         parts.append({"inline_data": {"mime_type": ph.mime_type, "data": ph.data_base64}})
     import httpx
-    try:
-        r = httpx.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-            json={"contents": [{"parts": parts}],
-                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}},
-            timeout=45)
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return PhotoDescribeOut.model_validate(json.loads(text))
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("photo-describe vision call failed")
-        raise HTTPException(status_code=502, detail={
-            "error": "photo_ai_failed",
-            "message": "We could not describe that photo automatically — your photo is still required; please type the description yourself."})
+    models: list[str] = []
+    for m in [os.environ.get("GEMINI_MODEL", "").strip(),
+              "gemini-2.5-flash", "gemini-2.0-flash",
+              "gemini-flash-latest", "gemini-1.5-flash"]:
+        if m and m not in models:
+            models.append(m)
+    payload = {"contents": [{"parts": parts}],
+               "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
+    last_exc: Optional[Exception] = None
+    for model in models:
+        try:
+            r = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json=payload, timeout=45)
+            logger.info("photo-describe model=%s status=%s", model, r.status_code)
+            if r.status_code == 404:
+                last_exc = httpx.HTTPStatusError(
+                    f"model {model} not found", request=r.request, response=r)
+                continue
+            r.raise_for_status()
+            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return PhotoDescribeOut.model_validate(json.loads(text))
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - typed 502 below
+            last_exc = exc
+            logger.exception("photo-describe vision call failed model=%s", model)
+            break
+    logger.error("photo-describe all models failed: %r", last_exc)
+    raise HTTPException(status_code=502, detail={
+        "error": "photo_ai_failed",
+        "message": "We could not describe that photo automatically — your photo is still required; please type the description yourself."})
 
 
 RESCUE_REQUEST_PAGE_HTML = """<!DOCTYPE html>
