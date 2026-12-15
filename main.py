@@ -82,8 +82,10 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import html as _html
 import math
 import os
+import secrets
 import time as _time
 import sqlite3
 import uuid
@@ -1123,6 +1125,9 @@ class RescueRequestIn(BaseModel):
     has_keys: Optional[bool] = None
     accident_damage_affects_loading: Optional[bool] = None
     consent: bool = False
+    # Client-operator contract e-signature (typed name = signature).
+    contract_accepted: bool = False
+    contract_signature_name: Optional[str] = Field(default=None, max_length=120)
     website: Optional[str] = Field(default=None, max_length=200)  # honeypot
 
 
@@ -1152,8 +1157,21 @@ class OperatorSignupIn(BaseModel):
     has_skates: bool = False
     motorway_work: bool = False
     consent: bool = False
+    # Standing client-operator contract e-signature (typed name).
+    contract_accepted: bool = False
+    contract_signature_name: Optional[str] = Field(default=None, max_length=120)
     invite_code: Optional[str] = Field(default=None, max_length=40)
     website: str = Field(default="", max_length=200)  # honeypot: humans leave blank
+
+
+class ContractAcceptIn(BaseModel):
+    """Operator per-job acceptance of the client-operator contract."""
+    job_reference: str = Field(min_length=4, max_length=40)
+    token: Optional[str] = Field(default=None, max_length=200)
+    operator_reference: str = Field(min_length=4, max_length=40)
+    phone: str = Field(min_length=7, max_length=30)
+    signature_name: str = Field(min_length=2, max_length=120)
+    accepted: bool = False
 
 
 class PaymentIn(BaseModel):
@@ -1347,6 +1365,8 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <label for="phone">Mobile *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
   <label for="email">Email</label><input id="email" type="email" autocomplete="email">
   <label style="font-weight:400"><input type="checkbox" id="consent" style="width:auto"> I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: Rescue Now is a booking platform only, my recovery contract is with the independent operator who attends, and damage or disputes are between me and that operator. I also agree Rescue Now can contact me about this request and I accept the pricing and attendance-fee terms above. *</label>
+  <label style="font-weight:400"><input type="checkbox" id="contract_accepted" style="width:auto"> I accept and e-sign the <a href="/contract" target="_blank">Client–Operator Recovery Contract</a> with the independent operator who attends (Rescue Now is booking technology only, not a party). *</label>
+  <label for="contract_signature_name">Type your full name to sign the contract *</label><input id="contract_signature_name" autocomplete="name" placeholder="Your full name = your electronic signature">
   <input class="hp" id="website" tabindex="-1" autocomplete="off">
   <button class="go" type="submit" id="go">Request my rescue</button>
   <div class="err" id="err"></div>
@@ -1403,13 +1423,13 @@ document.getElementById("f").addEventListener("submit",async e=>{e.preventDefaul
  pickup_location:document.getElementById("pickup").value.trim(),pickup_postcode:document.getElementById("ppost").value.trim()||null,
  dropoff_location:document.getElementById("dropoff").value.trim(),dropoff_postcode:document.getElementById("dpost").value.trim()||null,
  distance_miles:parseFloat(document.getElementById("miles").value),scheduled_at:rtype==="planned"&&sched?new Date(sched).toISOString():null,
- issue_description:document.getElementById("issue").value.trim()||null,photo_count:photoData.length,photo_described:photoDescribed,consent:document.getElementById("consent").checked,
+ issue_description:document.getElementById("issue").value.trim()||null,photo_count:photoData.length,photo_described:photoDescribed,consent:document.getElementById("consent").checked,contract_accepted:document.getElementById("contract_accepted").checked,contract_signature_name:document.getElementById("contract_signature_name").value.trim()||null,
  website:document.getElementById("website").value||null,...tri};
  const r=await fetch("/rescue-requests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
  const d=await r.json().catch(()=>({}));
  if(!r.ok){err.textContent=(d.detail||"Something went wrong — please check the form and try again.");err.style.display="block";return;}
  document.getElementById("f").style.display="none";const ok=document.getElementById("ok");ok.style.display="block";
- ok.innerHTML="<b>Request received — reference "+d.reference+"</b><br>"+d.message+"<br><br>Your fixed price: <b>"+(d.quote.total_gbp||"")+"</b><br><br>"+d.next_steps.map(s=>"• "+s).join("<br>");});
+ ok.innerHTML="<b>Request received — reference "+d.reference+"</b><br>"+d.message+"<br><br>Your fixed price: <b>"+(d.quote.total_gbp||"")+"</b><br><br>"+d.next_steps.map(s=>"• "+s).join("<br>")+(d.contract_url?'<br><br><a href="'+d.contract_url+'" target="_blank" style="font-weight:700">View / print your signed contract →</a>':"");});
 </script></body></html>
 """
 
@@ -1531,6 +1551,8 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <label for="invite">Invite code (only if Mario gave you one)</label><input id="invite" autocomplete="off">
     <input class="hp" id="website" tabindex="-1" autocomplete="off" aria-hidden="true">
     <div class="consent"><input type="checkbox" id="consent"><span>I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: I am an independent operator, the recovery contract is between me and the customer, and I alone am responsible for my work, insurance, licences, damage, disputes and my own taxes (income tax, NI, VAT) on the 75% I am paid. I'm happy for Rescue Now to store these details and contact me about operator work, and I understand I won't be dispatched until my documents are verified. *</span></div>
+    <div class="consent"><input type="checkbox" id="contract_accepted"><span>I accept and e-sign the standing <a href="/contract" target="_blank">Client–Operator Recovery Contract</a> for every job I accept (Rescue Now is booking technology only, not a party), and I will e-sign again per job when dispatched. *</span></div>
+    <label for="contract_signature_name">Type your full name to sign *</label><input id="contract_signature_name" autocomplete="name" placeholder="Your full name = your electronic signature">
     <div class="err" id="err"></div>
     <button id="go" type="submit">Register as an operator</button>
   </form>
@@ -1542,7 +1564,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <ol id="next" style="margin:0;padding-left:20px"></ol>
     <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
   </section>
-  <p class="foot">Rescue Now · UK-wide operator network building · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a></p>
+  <p class="foot">Rescue Now · UK-wide operator network building · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a> · <a href="/contract">Client–Operator Contract</a></p>
 </div></main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -1562,7 +1584,7 @@ $("f").addEventListener("submit",async e=>{
     registration:$("reg").value.trim(), mot_expiry:$("mot").value||null, max_payload_kg:num($("payload").value),
     has_winch:$("winch").checked, has_jump_pack:$("jump").checked, has_straps:$("straps").checked,
     has_skates:$("skates").checked, motorway_work:$("motorway").checked,
-    consent:$("consent").checked, invite_code:$("invite").value.trim()||null, website:$("website").value
+    consent:$("consent").checked, contract_accepted:$("contract_accepted").checked, contract_signature_name:$("contract_signature_name").value.trim()||null, invite_code:$("invite").value.trim()||null, website:$("website").value
   };
   if(!body.name||!body.phone||!body.base_area||!body.registration){err.textContent="Please fill in your name, mobile, base area and vehicle registration.";err.style.display="block";return}
   if(!body.consent){err.textContent="Please tick the consent box so we can register you.";err.style.display="block";return}
@@ -1818,7 +1840,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <details><summary>Who pays tax on a job?</summary><p>Each side pays its own. Operators keep 75% of every charge and are solely responsible for their income tax, National Insurance and VAT. Customers are responsible for any tax or charge that is legally theirs.</p></details>
 <details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
 </div></section>
-<p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. Damage, disputes and taxes sit with the customer and operator — see our <a href="/terms">terms</a>. In a genuine emergency call 999 first.</p>
+<p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. Damage, disputes and taxes sit with the customer and operator — see our <a href="/terms">terms</a> and the <a href="/contract">client–operator contract</a> both sides e-sign. In a genuine emergency call 999 first.</p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
@@ -2149,6 +2171,157 @@ $("recalc").onclick=async()=>{try{await route();showAlert("Route recalculated.",
 </script></body></html>
 """
 
+CONTRACT_VERSION = "2026-12-15 v1"
+
+
+def contract_html(job: Optional[dict[str, Any]] = None) -> str:
+    """Plain-English Client-Operator Recovery Contract. Public template when
+    job is None; filled, printable copy (with e-signature status) per job."""
+    j = job or {}
+    def v(key: str, blank: str = "— to be completed on booking —") -> str:
+        val = j.get(key)
+        return _html.escape(str(val)) if val not in (None, "") else blank
+    client_sig = j.get("client_acceptance") or {}
+    op_sig = j.get("operator_acceptance") or {}
+    def sig_line(label: str, sig: dict[str, Any]) -> str:
+        if sig.get("signature_name"):
+            return (f"<p><b>{label} e-signed:</b> {_html.escape(str(sig['signature_name']))} "
+                    f"at {_html.escape(str(sig.get('accepted_at') or ''))} (electronic signature — typed name, "
+                    f"acceptance recorded with timestamp, IP and device details).</p>")
+        return f"<p><b>{label}:</b> not yet e-signed.</p>"
+    tariff = v("request_type", "emergency / planned")
+    return f"""<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — Client–Operator Recovery Contract</title>
+<style>
+:root{{--ink:#14202e;--mut:#5a6b7c;--line:#dbe3ec;--amber:#f5a623;--navy:#0f2a44}}
+*{{box-sizing:border-box}}body{{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:#f6f8fb}}
+.wrap{{max-width:760px;margin:0 auto;padding:0 16px}}
+header{{background:var(--navy);color:#fff;padding:26px 0 20px}}
+.brand{{font-weight:800;letter-spacing:.14em;font-size:13px;color:var(--amber)}}
+h1{{font-size:27px;margin:8px 0 6px;line-height:1.15}}.sub{{color:#c7d5e4;line-height:1.5;margin:0}}
+main{{padding:18px 0 44px}}.card{{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 20px}}
+h2{{font-size:17px;margin:22px 0 6px}}h2:first-child{{margin-top:0}}
+p,li,td{{line-height:1.6;font-size:15px}}ul{{padding-left:20px;margin:6px 0}}
+table{{width:100%;border-collapse:collapse;margin:8px 0}}td{{border:1px solid var(--line);padding:8px 10px;vertical-align:top}}
+td:first-child{{font-weight:700;width:38%;background:#f6f8fb}}
+.key{{background:#fff7e0;border:1px solid #f0d48a;border-radius:10px;padding:12px 14px}}
+a{{color:#0b5cad}}.small{{font-size:12.5px;color:var(--mut);line-height:1.5}}
+.print{{display:inline-block;margin:14px 0;padding:12px 18px;background:var(--navy);color:#fff;border-radius:10px;font-weight:700;text-decoration:none}}
+@media print{{body{{background:#fff}}header{{background:#fff;color:#000}}.sub{{color:#333}}.card{{border:0}}.print{{display:none}}}}
+</style></head><body>
+<header><div class="wrap"><div class="brand">RESCUE NOW</div>
+<h1>Client–Operator Recovery Contract</h1>
+<p class="sub">Plain English. This contract is between the client and the independent operator. Rescue Now only provides the booking technology — it is not a party to this contract.</p>
+</div></header>
+<main><div class="wrap"><div class="card">
+
+<h2>1. The parties</h2>
+<p class="key"><b>Client:</b> {v("client_name", "the customer named on the booking")}<br>
+<b>Operator:</b> {v("operator_name", "the independent recovery operator who accepts and attends the job")} {v("operator_reference", "")}<br>
+<b>Rescue Now</b> provides booking, pricing and dispatch-record technology only. Rescue Now is <b>not</b> a party to this contract, is not the operator&rsquo;s employer, agent or partner, does not own the recovery vehicle, and is not breakdown-cover insurance.</p>
+
+<h2>2. The job</h2>
+<table>
+<tr><td>Job reference</td><td>{v("reference")}</td></tr>
+<tr><td>Tariff</td><td>{tariff} (emergency: £75 base / £90 minimum, +25% out of hours · planned: £55 base / £65 minimum, +15% out of hours; first 5 miles included, then per mile by vehicle type)</td></tr>
+<tr><td>Vehicle</td><td>{v("vehicle_class")} · registration {v("vehicle_registration")}</td></tr>
+<tr><td>Pickup</td><td>{v("pickup_location")} {v("pickup_postcode", "")}</td></tr>
+<tr><td>Drop-off</td><td>{v("dropoff_location")} {v("dropoff_postcode", "")}</td></tr>
+<tr><td>Distance / price</td><td>{v("distance_miles")} miles · fixed price {v("price_gbp", "as quoted and confirmed before dispatch")}</td></tr>
+<tr><td>Photo description</td><td>{v("issue_description", "the client&rsquo;s mandatory vehicle photo and edited AI description on the booking record")}</td></tr>
+</table>
+<p>The fixed price is based on the client&rsquo;s photo and description. Of every charge, 75% is the operator&rsquo;s fee and 25% is Rescue Now&rsquo;s platform commission — that split is a separate arrangement between the operator and the platform and does not make Rescue Now a party to this contract or liable for the job.</p>
+
+<h2>3. The operator agrees to</h2>
+<ul>
+<li>Hold the correct driving licence for the recovery vehicle and any trailer, and valid motor insurance covering hire-and-reward recovery work for this job.</li>
+<li>Use a roadworthy, taxed vehicle with valid MOT/annual test where required, and hold an operator licence where the law requires one for the work accepted (planned moves of non-broken-down vehicles over 3,500kg can require one).</li>
+<li>Load, secure, transport and unload the client&rsquo;s vehicle with reasonable care and skill, obey traffic law, and only accept work they are licensed, insured and equipped to do safely.</li>
+<li>Be solely responsible for damage, injury or loss caused by their work or driving — claims are made against the operator and their insurer.</li>
+<li>Pay their own taxes (income tax, National Insurance, VAT where applicable) on their 75%. They are an independent business, not an employee or worker of the client or of Rescue Now.</li>
+</ul>
+
+<h2>4. The client agrees to</h2>
+<ul>
+<li>Give an accurate photo and description of the vehicle, condition, location and access, and correct anything the AI description got wrong before booking.</li>
+<li>Have the right to move the vehicle (owner, or authorised by the owner), provide keys/access as stated, be reachable, and remove valuables and personal items (neither party is responsible for items left in the vehicle unless the operator agrees otherwise in writing).</li>
+<li>Pay the fixed price, plus any charge that properly applies under clause 5.</li>
+<li>Pay any taxes or charges that are legally theirs.</li>
+</ul>
+
+<h2>5. Cancellation, attendance, waiting, misdescription</h2>
+<ul>
+<li><b>Cancellation</b> once the operator is en route to pickup: £25 emergency / £20 planned.</li>
+<li><b>Attendance / misdescription:</b> if the vehicle or access differs materially from the photo/description and the job cannot proceed as booked, £90 emergency / £65 planned; if it can proceed at a different price, the operator re-quotes and the client may accept or cancel under this clause.</li>
+<li><b>Waiting</b> beyond 15 minutes at pickup or drop-off caused by the client: £10 per 10 minutes.</li>
+<li>Charges under this clause are split 75% operator / 25% platform like every charge.</li>
+</ul>
+
+<h2>6. Damage and disputes — directly between client and operator</h2>
+<p>Any damage, delay, quality issue or dispute about the job is between the client and the operator directly (and the operator&rsquo;s insurer). Rescue Now is not liable for it and does not decide it; as a courtesy it may pass messages and share the booking record, photos, agreed price and acceptance records, without becoming a party.</p>
+
+<h2>7. Liability</h2>
+<p>Each party is liable for loss they cause, subject to this clause. To the maximum extent permitted by law, neither party is liable to the other for indirect or consequential loss (such as loss of use, hire costs or missed appointments), and the operator&rsquo;s total liability under this contract is capped at the job price paid, except where the law does not allow a cap. Nothing in this contract excludes or limits liability that cannot legally be excluded — including death or personal injury caused by negligence, fraud or fraudulent misrepresentation, or the client&rsquo;s statutory consumer rights. Rescue Now has no liability under this contract, as it is not a party; its separate platform terms apply to use of the booking technology.</p>
+
+<h2>8. General</h2>
+<p>This contract is governed by the law of England and Wales; where the job takes place in Scotland or Northern Ireland, the client&rsquo;s mandatory consumer rights under the law there are preserved. If any part is unenforceable, the rest still applies. Changes must be agreed by both parties (a re-quote accepted by the client counts). Contract version: {CONTRACT_VERSION}.</p>
+
+<h2>9. Electronic signatures — how acceptance works</h2>
+<p>The client e-signs by ticking the contract box and typing their full name when requesting the job. The operator e-signs this standing contract at sign-up and e-signs again for each job when accepting dispatch. Typing your name with the acceptance box ticked is your electronic signature and binds you to this contract; each acceptance is recorded with the name, date/time, IP address and device details.</p>
+{sig_line("Client", client_sig)}
+{sig_line("Operator", op_sig)}
+<a class="print" href="#" onclick="window.print();return false">Print / save as PDF</a>
+<p class="small">Rescue Now · booking technology only · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a> · <a href="/contract/accept">Operator: accept a job contract</a> · <a href="/terms">Platform terms</a></p>
+</div></div></main></body></html>
+"""
+
+
+CONTRACT_ACCEPT_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — Operator: accept job contract</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#14202e;background:#f6f8fb}
+.wrap{max-width:560px;margin:0 auto;padding:20px 16px 44px}
+.card{background:#fff;border:1px solid #dbe3ec;border-radius:14px;padding:20px}
+label{display:block;font-weight:700;margin:14px 0 5px}input{width:100%;padding:13px;border:1px solid #c4d0de;border-radius:10px;font-size:16px}
+.go{width:100%;padding:15px;margin-top:18px;border:0;border-radius:11px;background:#0f2a44;color:#fff;font-size:17px;font-weight:800;cursor:pointer}
+.err{display:none;background:#fdecec;border:1px solid #f3b3b3;border-radius:10px;padding:12px;margin-top:14px}
+.ok{display:none;background:#e8f7ee;border:1px solid #a8dcbc;border-radius:10px;padding:14px;margin-top:14px}
+.small{font-size:13px;color:#5a6b7c;line-height:1.5}a{color:#0b5cad}
+</style></head><body><div class="wrap"><div class="card">
+<h1 style="font-size:24px;margin:0 0 6px">Accept this job&rsquo;s contract</h1>
+<p class="small">Operators: e-sign the <a href="/contract" target="_blank">Client–Operator Recovery Contract</a> for the job dispatch gave you. The contract is between you and the client; Rescue Now is booking technology only.</p>
+<label>Job reference (e.g. RNJ-ABC123)</label><input id="jobref" placeholder="RNJ-XXXXXX">
+<label>Contract token (from dispatch link, if given)</label><input id="token" placeholder="optional if dispatch sent a link">
+<label>Your operator reference</label><input id="opref" placeholder="RN-XXXXXX">
+<label>Your mobile number</label><input id="phone" type="tel" placeholder="07…">
+<label style="font-weight:400"><input type="checkbox" id="accepted" style="width:auto"> I accept and e-sign the Client–Operator Recovery Contract for this job. *</label>
+<label>Type your full name to sign *</label><input id="sig" placeholder="Your full name = your electronic signature">
+<button class="go" id="go">E-sign &amp; accept job contract</button>
+<div class="err" id="err"></div><div class="ok" id="ok"></div>
+</div></div>
+<script>
+const q=new URLSearchParams(location.search);
+if(q.get("job"))document.getElementById("jobref").value=q.get("job");
+if(q.get("token"))document.getElementById("token").value=q.get("token");
+document.getElementById("go").onclick=async()=>{
+ const err=document.getElementById("err"),ok=document.getElementById("ok");
+ err.style.display="none";ok.style.display="none";
+ const body={job_reference:document.getElementById("jobref").value.trim(),token:document.getElementById("token").value.trim()||null,
+ operator_reference:document.getElementById("opref").value.trim(),phone:document.getElementById("phone").value.trim(),
+ signature_name:document.getElementById("sig").value.trim(),accepted:document.getElementById("accepted").checked};
+ const r=await fetch("/api/v1/contract-accept",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){err.textContent=(typeof d.detail==="string"?d.detail:"Could not record acceptance — check the details.");err.style.display="block";return;}
+ ok.innerHTML="<b>Contract e-signed ✓</b><br>"+d.message+(d.contract_url?'<br><a href="'+d.contract_url+'" target="_blank" style="font-weight:700">View / print the signed contract →</a>':"");
+ ok.style.display="block";};
+</script></body></html>
+"""
+
+
 TERMS_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2217,7 +2390,7 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 <h2>10. Accepting these terms</h2>
 <p>By ticking the acceptance box on the rescue request or operator sign-up, you accept these terms. If you do not accept them, do not use the platform. We may update these terms; the version on this page when you book or sign up is the one that applies to that booking or sign-up.</p>
 
-<p class="small">Rescue Now · UK-wide · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
+<p class="small">Rescue Now · UK-wide · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a></p>
 </div></div></main></body></html>
 """
 
@@ -2356,6 +2529,32 @@ def create_app(store: Any = None) -> FastAPI:
             out["events"] = store.list_events(job["id"])
         return out
 
+    def _event_meta(ev: dict[str, Any]) -> dict[str, Any]:
+        meta = ev.get("metadata") or {}
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = {}
+        return meta if isinstance(meta, dict) else {}
+
+    def find_job_by_reference(reference: str) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+        ref = reference.strip().upper()
+        for job in store.all_jobs():
+            for ev in store.list_events(job["id"]):
+                meta = _event_meta(ev)
+                if str(meta.get("reference") or "").upper() == ref:
+                    return job, meta
+        return None
+
+    def acceptance_record(role: str, signature_name: str, request: Optional[Request]) -> dict[str, Any]:
+        return {
+            "role": role, "signature_name": signature_name.strip(),
+            "accepted_at": _now_iso(), "contract_version": CONTRACT_VERSION,
+            "ip": (request.client.host if request and request.client else None),
+            "user_agent": (request.headers.get("user-agent") if request else None),
+        }
+
     def payment_view(p: dict[str, Any]) -> dict[str, Any]:
         out = dict(p)
         for field in ("amount_pence", "platform_fee_pence", "driver_payout_pence", "tip_pence"):
@@ -2389,6 +2588,12 @@ def create_app(store: Any = None) -> FastAPI:
         from fastapi.responses import HTMLResponse
 
         return HTMLResponse(TERMS_HTML)
+
+    @app.get("/contract", tags=["health"], include_in_schema=False)
+    def contract_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(contract_html())
 
     @app.get("/auth-check", tags=["health"])
     def auth_check(request: Request) -> dict[str, Any]:
@@ -2758,12 +2963,14 @@ def create_app(store: Any = None) -> FastAPI:
         return HTMLResponse(OPERATOR_SIGNUP_HTML)
 
     @app.post("/operator-signups", tags=["drivers"], status_code=201)
-    def create_operator_signup(body: OperatorSignupIn) -> dict[str, Any]:
+    def create_operator_signup(body: OperatorSignupIn, request: Request) -> dict[str, Any]:
         # Public, but pending-only: a sign-up can never dispatch itself.
         if body.website.strip():
             raise HTTPException(status_code=422, detail="could not process this sign-up")
         if not body.consent:
             raise HTTPException(status_code=422, detail="please tick the consent box to register")
+        if not body.contract_accepted or len((body.contract_signature_name or "").strip()) < 2:
+            raise HTTPException(status_code=422, detail="please tick the contract box and type your full name to e-sign the standing Client-Operator Recovery Contract")
         signup_code = os.environ.get("RESCUENOW_SIGNUP_CODE")
         if signup_code and (body.invite_code or "").strip() != signup_code:
             raise HTTPException(status_code=403, detail="invite code not recognised — check the code Mario sent you")
@@ -2833,6 +3040,8 @@ def create_app(store: Any = None) -> FastAPI:
             "kit": {"winch": body.has_winch, "jump_pack": body.has_jump_pack,
                     "straps": body.has_straps, "skates": body.has_skates},
             "motorway_work": body.motorway_work,
+            "standing_contract_acceptance": acceptance_record(
+                "operator", body.contract_signature_name or body.name, request),
         }
         signup_recorded = True
         try:
@@ -2876,6 +3085,80 @@ def create_app(store: Any = None) -> FastAPI:
         if _normalise_phone(phone) != _normalise_phone(registered):
             raise HTTPException(status_code=403, detail="mobile number does not match this reference")
         return signup
+
+
+    @app.get("/contract/accept", tags=["jobs"], include_in_schema=False)
+    def contract_accept_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(CONTRACT_ACCEPT_HTML)
+
+    @app.post("/api/v1/contract-accept", tags=["jobs"])
+    def contract_accept(body: ContractAcceptIn, request: Request) -> dict[str, Any]:
+        """Operator e-signs the client-operator contract for one job.
+        Identity = operator reference + registered mobile (same check as
+        document upload); job found by reference, token checked if given."""
+        if not body.accepted:
+            raise HTTPException(status_code=422, detail="please tick the acceptance box to e-sign the contract")
+        signup = _verified_signup(body.operator_reference.strip().upper(), body.phone)
+        found = find_job_by_reference(body.job_reference)
+        if found is None:
+            raise HTTPException(status_code=404, detail="job reference not recognised — check the reference dispatch gave you")
+        job, meta = found
+        if body.token and body.token != meta.get("contract_token"):
+            raise HTTPException(status_code=403, detail="contract token does not match this job")
+        driver = store.get_driver(signup["driver_id"]) if signup.get("driver_id") else None
+        record = acceptance_record("operator", body.signature_name, request)
+        record["operator_reference"] = signup.get("reference")
+        record["operator_name"] = (driver or {}).get("name") or body.signature_name.strip()
+        store.add_event({
+            "id": _new_id(), "job_id": job["id"], "actor_id": signup.get("driver_id"),
+            "event_type": "contract_acceptance", "from_status": job.get("status"),
+            "to_status": job.get("status"), "lat": None, "lng": None,
+            "metadata": {"reference": meta.get("reference"),
+                         "operator_contract_acceptance": record},
+            "created_at": _now_iso(),
+        })
+        token = meta.get("contract_token")
+        return {
+            "reference": meta.get("reference"), "accepted": True,
+            "contract_url": f"/contract/{meta.get('reference')}?token={token}" if token else None,
+            "message": "You have e-signed the Client-Operator Recovery Contract for this job. The contract is between you and the client; Rescue Now is booking technology only.",
+        }
+
+    @app.get("/contract/{job_reference}", tags=["jobs"], include_in_schema=False)
+    def contract_filled_page(job_reference: str, token: Optional[str] = Query(default=None),
+                             x_api_key: Optional[str] = Header(default=None)) -> Any:
+        from fastapi.responses import HTMLResponse
+
+        found = find_job_by_reference(job_reference)
+        if found is None:
+            raise HTTPException(status_code=404, detail="contract not found")
+        job, meta = found
+        if not (has_valid_key(x_api_key) and x_api_key) and token != meta.get("contract_token"):
+            raise HTTPException(status_code=403, detail="this contract link needs its private token — use the link from your booking confirmation")
+        operator_acceptance = None
+        for ev in store.list_events(job["id"]):
+            m = _event_meta(ev)
+            if m.get("operator_contract_acceptance"):
+                operator_acceptance = m["operator_contract_acceptance"]
+        quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+        view = {
+            "reference": meta.get("reference"), "request_type": meta.get("request_type"),
+            "client_name": job.get("booked_for_name"),
+            "operator_name": (operator_acceptance or {}).get("operator_name"),
+            "operator_reference": (operator_acceptance or {}).get("operator_reference"),
+            "vehicle_class": (quote or {}).get("vehicle_class") or meta.get("vehicle_class"),
+            "vehicle_registration": job.get("vehicle_registration") or meta.get("vehicle_registration"),
+            "pickup_location": job.get("pickup_location"), "pickup_postcode": job.get("pickup_postcode"),
+            "dropoff_location": job.get("dropoff_location"), "dropoff_postcode": job.get("dropoff_postcode"),
+            "distance_miles": job.get("distance_miles"),
+            "price_gbp": gbp(int(quote["total_pence"])) if quote and quote.get("total_pence") is not None else None,
+            "issue_description": job.get("customer_notes"),
+            "client_acceptance": meta.get("client_contract_acceptance"),
+            "operator_acceptance": operator_acceptance,
+        }
+        return HTMLResponse(contract_html(view))
 
     @app.get("/operator-documents", tags=["drivers"], include_in_schema=False)
     def operator_documents_page() -> Any:
@@ -2991,11 +3274,13 @@ def create_app(store: Any = None) -> FastAPI:
         return call_gemini_photo_describe(body.photos, body.context).model_dump()
 
     @app.post("/rescue-requests", tags=["jobs"], status_code=201)
-    def create_rescue_request(body: RescueRequestIn) -> dict[str, Any]:
+    def create_rescue_request(body: RescueRequestIn, request: Request) -> dict[str, Any]:
         if body.website:
             raise HTTPException(status_code=422, detail="submission rejected")
         if not body.consent:
             raise HTTPException(status_code=422, detail="please tick the consent box so we can contact you about your rescue")
+        if not body.contract_accepted or len((body.contract_signature_name or "").strip()) < 2:
+            raise HTTPException(status_code=422, detail="please tick the contract box and type your full name to e-sign the Client-Operator Recovery Contract")
         if body.request_type not in ("emergency", "planned"):
             raise HTTPException(status_code=422, detail="request_type must be emergency or planned")
         if body.job_type not in JOB_TYPES:
@@ -3042,28 +3327,34 @@ def create_app(store: Any = None) -> FastAPI:
         job = store.update_job(job["id"], {"status": "requested"}) or job
         store.update_quote_status(quote["id"], "accepted")
         reference = "RNJ-" + job["id"].replace("-", "")[:6].upper()
+        contract_token = secrets.token_urlsafe(24)
+        client_acceptance = acceptance_record("client", body.contract_signature_name or body.name, request)
         store.add_event({
             "id": _new_id(), "job_id": job["id"], "actor_id": None,
             "event_type": "status_change", "from_status": "quoted", "to_status": "requested",
             "lat": None, "lng": None,
             "metadata": {"source": "request-rescue-page", "reference": reference,
-                         "request_type": body.request_type, "triage": triage, "photo_count": body.photo_count, "photo_described": body.photo_described},
+                         "request_type": body.request_type, "triage": triage, "photo_count": body.photo_count, "photo_described": body.photo_described,
+                         "contract_token": contract_token, "client_contract_acceptance": client_acceptance,
+                         "vehicle_registration": body.vehicle_registration, "vehicle_class": body.vehicle_class},
             "created_at": _now_iso(),
         })
         return {
             "reference": reference,
+            "contract_url": f"/contract/{reference}?token={contract_token}",
             "job_id": job["id"],
             "status": "requested",
             "request_type": body.request_type,
             "quote": quote_view({**breakdown, **quote}),
             "message": ("Your rescue request is in. Rescue Now dispatch will call you shortly "
-                        "to confirm details, take the £75 card pre-authorisation and assign "
+                        "to confirm details, take the card pre-authorisation and assign "
                         "your operator."),
             "next_steps": [
                 "Keep your phone handy — dispatch calls to confirm pickup, destination and price",
-                "A £75 card pre-authorisation is taken at confirmation (it counts toward your job price)",
+                "A card pre-authorisation is taken at confirmation (it counts toward your job price)",
                 "Your operator's name, vehicle and ETA are sent once assigned",
-                "Price is based on the condition you described — if the vehicle differs materially on arrival we may re-quote, and the £75 attendance fee applies if the job cannot proceed",
+                "Price is based on the condition you described — if the vehicle differs materially on arrival we may re-quote, and the attendance fee (£90 emergency / £65 planned) applies if the job cannot proceed",
+                "Your e-signed Client-Operator Contract is linked below — the operator e-signs it too when accepting your job",
             ],
         }
 

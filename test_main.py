@@ -411,7 +411,7 @@ SIGNUP = {
     "vehicle_type": "flatbed", "vehicle_make": "Iveco", "vehicle_model": "Daily",
     "registration": "ab12 cde", "mot_expiry": "2027-03-15", "max_payload_kg": 3500,
     "has_winch": True, "has_jump_pack": True, "motorway_work": True,
-    "consent": True,
+    "consent": True, "contract_accepted": True, "contract_signature_name": "Test Operator",
 }
 
 
@@ -457,6 +457,7 @@ RESCUE = {
     "rolls_freely": True, "wheels_attached": True,
     "multistorey_or_underground": False, "has_keys": True,
     "accident_damage_affects_loading": False, "consent": True,
+    "contract_accepted": True, "contract_signature_name": "Test Customer",
 }
 
 
@@ -522,6 +523,7 @@ def _signup_payload(**over):
     body = {
         "name": "Test Operator", "phone": "07700900123", "base_area": "Slough",
         "registration": "AB12CDE", "declares_hire_reward": True, "consent": True,
+        "contract_accepted": True, "contract_signature_name": "Test Operator",
     }
     body.update(over)
     return body
@@ -767,3 +769,53 @@ def test_live_map_and_navigate_pages(client):
                    "obey the actual signs", "incomplete or out of date",
                    "Recalculate route", "Turns"):
         assert marker in nav.text, marker
+
+
+def test_client_operator_contract_flow(client):
+    # public template
+    page = client.get("/contract")
+    assert page.status_code == 200
+    for marker in ("Client–Operator Recovery Contract", "not a party",
+                   "75%", "£90", "£65", "England and Wales",
+                   "electronic signature", "hire-and-reward"):
+        assert marker in page.text, marker
+    # client must e-sign to request
+    assert client.post("/rescue-requests", json=dict(
+        RESCUE, contract_accepted=False)).status_code == 422
+    assert client.post("/rescue-requests", json=dict(
+        RESCUE, contract_signature_name="")).status_code == 422
+    r = client.post("/rescue-requests", json=RESCUE)
+    assert r.status_code == 201, r.text
+    ref, contract_url = r.json()["reference"], r.json()["contract_url"]
+    assert contract_url.startswith(f"/contract/{ref}?token=")
+    # filled contract needs token (or API key)
+    assert client.get(f"/contract/{ref}").status_code == 403
+    filled = client.get(contract_url)
+    assert filled.status_code == 200
+    assert "Test Customer" in filled.text and "e-signed" in filled.text
+    assert "Operator:</b> not yet e-signed" in filled.text
+    assert "AB12 CDE" in filled.text
+    # operator must e-sign standing contract at signup
+    assert client.post("/operator-signups", json=dict(
+        SIGNUP, contract_accepted=False)).status_code == 422
+    op = client.post("/operator-signups", json=SIGNUP)
+    assert op.status_code == 201, op.text
+    op_ref = op.json()["reference"]
+    # per-job acceptance: guards then success
+    base = {"job_reference": ref, "operator_reference": op_ref,
+            "phone": SIGNUP["phone"], "signature_name": "Test Operator",
+            "accepted": True}
+    assert client.post("/api/v1/contract-accept",
+                       json=dict(base, accepted=False)).status_code == 422
+    assert client.post("/api/v1/contract-accept",
+                       json=dict(base, phone="07700900999")).status_code == 403
+    assert client.post("/api/v1/contract-accept",
+                       json=dict(base, token="wrong")).status_code == 403
+    ok = client.post("/api/v1/contract-accept", json=base)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["accepted"] is True
+    filled2 = client.get(contract_url)
+    assert "Operator e-signed:</b> Test Operator" in filled2.text
+    accept_page = client.get("/contract/accept")
+    assert accept_page.status_code == 200
+    assert "Accept this job" in accept_page.text
