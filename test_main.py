@@ -676,3 +676,68 @@ def test_terms_page_liability_and_taxes(client):
     home = client.get("/", headers={"Accept": "text/html"}).text
     assert "Who is liable if my vehicle is damaged?" in home
     assert "Who pays tax on a job?" in home
+
+
+# --- live map + navigation ---------------------------------------------------
+def test_operator_location_approx_public_exact_dispatch(client):
+    _main._operator_locations.clear()
+    r = client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST01", "lat": 51.51053, "lng": -0.59504,
+        "heading": 90, "speed_mph": 12, "status": "available"})
+    assert r.status_code == 200, r.text
+    pub = client.get("/api/v1/operators-live").json()
+    assert pub["count"] == 1 and pub["by_area"] == {"Slough area": 1}
+    op = pub["operators"][0]
+    # snapped to ~1km grid centre, not the exact fix; no identity fields
+    assert op["approx_lat"] == 51.515 and op["approx_lng"] == -0.5925
+    assert set(op) == {"approx_lat", "approx_lng", "area", "status"}
+    assert "RN-TEST01" not in str(pub)
+    # exact feed needs the dispatch key
+    assert client.get("/api/v1/operators-live/exact").status_code == 401
+    exact = client.get("/api/v1/operators-live/exact", headers=HEADERS).json()
+    assert exact["operators"][0]["lat"] == 51.51053
+    assert exact["operators"][0]["operator_reference"] == "RN-TEST01"
+    # stop sharing removes immediately
+    r = client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST01", "sharing": False})
+    assert r.json()["sharing"] is False
+    assert client.get("/api/v1/operators-live").json()["count"] == 0
+
+
+def test_operator_location_validation_and_stale_ttl(client):
+    _main._operator_locations.clear()
+    assert client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST02", "lat": 91, "lng": 0}).status_code == 422
+    assert client.post("/api/v1/operator-location", json={
+        "operator_reference": "bogus", "lat": 51.5, "lng": -0.59}).status_code == 422
+    assert client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST02"}).status_code == 422
+    assert client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST02", "lat": 51.5, "lng": -0.59,
+        "status": "sleeping"}).status_code == 422
+    client.post("/api/v1/operator-location", json={
+        "operator_reference": "RN-TEST02", "lat": 51.5105, "lng": -0.595})
+    assert client.get("/api/v1/operators-live").json()["count"] == 1
+    # age it past the 10-minute TTL -> pruned from both feeds
+    _main._operator_locations["RN-TEST02"]["updated_at_epoch"] -= 601
+    pub = client.get("/api/v1/operators-live").json()
+    assert pub["count"] == 0 and "coverage building" in pub["empty_message"]
+    _main._operator_locations.clear()
+
+
+def test_live_map_and_navigate_pages(client):
+    home = client.get("/app").text
+    for marker in ("Live map", "Operators live in the area", "operators joining",
+                   "coverage building", "leaflet", "OpenStreetMap contributors",
+                   "share my live location", "every 20 seconds", "/navigate",
+                   "approximate"):
+        assert marker.lower() in home.lower(), marker
+    nav = client.get("/navigate")
+    assert nav.status_code == 200
+    for marker in ("Driver navigation", "router.project-osrm.org",
+                   "nominatim.openstreetmap.org", "overpass-api.de",
+                   "speed_camera", "maxspeed", "watchPosition",
+                   "mph (GPS)", "ETA remaining", "miles remaining",
+                   "obey the actual signs", "incomplete or out of date",
+                   "Recalculate route", "Turns"):
+        assert marker in nav.text, marker

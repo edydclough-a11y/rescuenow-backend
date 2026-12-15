@@ -1544,6 +1544,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
   </section>
   <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly. <a href="/terms">Terms: liability &amp; taxes</a></p>
 </div></main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 $("f").addEventListener("submit",async e=>{
@@ -1682,6 +1683,7 @@ HOME_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rescue Now — fixed-price vehicle rescue, Slough & Berkshire</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <meta name="description" content="Instant fixed-price vehicle rescue and planned movements in Slough & Berkshire. No membership. Quote, coverage, payload and breakdown tools.">
 <style>
 :root{--ink:#101c2a;--accent:#e8590c;--accent2:#ffb37a;--line:#d8dee6;--mut:#5a6a7a;--bg:#f4f6f9;--ok:#137333}
@@ -1728,7 +1730,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 </div></header>
 <nav class="tabs" role="tablist">
 <button class="on" data-t="quote">Quote</button><button data-t="coverage">Coverage</button>
-<button data-t="tools">Driver tools</button><button data-t="operators">Operators</button><button data-t="help">Help</button>
+<button data-t="map">Live map</button><button data-t="tools">Driver tools</button><button data-t="operators">Operators</button><button data-t="help">Help</button>
 </nav>
 <main><div class="wrap">
 
@@ -1757,7 +1759,24 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <div class="card"><h2>How it works</h2><p>1. Quote instantly. 2. Request with honest triage answers. 3. Dispatch confirms price and operator. 4. Operator attends — your contract is with that independent operator; Rescue Now keeps the booking, price and photo record.</p></div>
 </section>
 
+
+<section class="panel" id="p-map">
+<div class="card"><h2>Operators live in the area</h2>
+<p>Approved operators who choose to share their location appear here as approximate areas (about 1km — never exact, no names or plates). Refreshes every 30 seconds.</p>
+<div id="livemap" style="height:380px;border-radius:12px;border:1px solid var(--line);z-index:0"></div>
+<div class="out" id="mapout">Loading live operators…</div>
+<button class="act" id="myloc">📍 Show my location</button>
+<p class="small">Map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. No marker does not mean no help — request a rescue and dispatch confirms honestly.</p></div>
+</section>
+
 <section class="panel" id="p-tools">
+
+<div class="card"><h2>Operator: share my live location</h2>
+<p>Opt-in only. While on, your position is sent every 20 seconds so dispatch can send you the nearest jobs; customers only ever see an approximate ~1km area, never your exact position, name or plate. Switch off any time — you disappear from the map.</p>
+<label>Your operator reference</label><input id="opref" placeholder="RN-XXXXXX">
+<button class="act" id="sharebtn">Start sharing</button>
+<div class="out" id="shareout" style="display:none"></div>
+<p class="small">Driving somewhere? Use <a href="/navigate"><b>driver navigation</b></a> — live speed, ETA, speed-limit and camera alerts.</p></div>
 <div class="card check"><h2>Broken down? Do this first</h2>
 <label><input type="checkbox"> Hazards on, wheels straight, handbrake on</label>
 <label><input type="checkbox"> Everyone out, behind the barrier / well off the road</label>
@@ -1843,6 +1862,276 @@ function fuel(){const l=(+$("fm").value/+$("fmpg").value)*4.54609;
 function earn(){$("oj").textContent=$("ojr").value;const w=+$("ojr").value*+$("op").value*0.75;
  $("oout").innerHTML="You keep <b class='big'>£"+w.toFixed(0)+"/week</b><br>≈ £"+(w*52).toLocaleString()+"/year at that rate, before your costs.";}
 $("ojr").oninput=earn;$("op").oninput=earn;earn();
+// ---- live map + operator location sharing ----
+let liveMap=null,liveMarkers=[],mapTimer=null;
+async function refreshLive(){
+ try{const r=await fetch("/api/v1/operators-live");const d=await r.json();
+  liveMarkers.forEach(m=>m.remove());liveMarkers=[];
+  (d.operators||[]).forEach(o=>{
+   const mk=L.marker([o.approx_lat,o.approx_lng],{icon:L.divIcon({className:"",
+    html:"<div style='width:22px;height:22px;border-radius:50%;background:#e8590c;border:3px solid #fff;box-shadow:0 0 0 8px rgba(232,89,12,.35)'></div>",
+    iconSize:[22,22]})}).addTo(liveMap)
+    .bindPopup("Operator available — "+o.area+" (approximate area)");
+   liveMarkers.push(mk);});
+  $("mapout").innerHTML=d.count
+   ?"<b>"+d.count+" operator(s) live now</b> — "+Object.entries(d.by_area).map(([a,n])=>n+" in "+a).join(", ")+". Request a rescue and dispatch assigns the nearest approved operator."
+   :"<b>Operators joining — coverage building.</b> Nobody is sharing a live location right now. That does not mean no help: request a rescue and dispatch will confirm honestly whether an approved operator can cover you.";
+ }catch(e){$("mapout").textContent="Live map unavailable right now — request a rescue and dispatch confirms.";}}
+function initLiveMap(){
+ if(liveMap){liveMap.invalidateSize();refreshLive();return;}
+ liveMap=L.map("livemap").setView([51.5105,-0.5950],11);
+ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap contributors"}).addTo(liveMap);
+ refreshLive();mapTimer=setInterval(refreshLive,30000);}
+document.querySelectorAll("nav.tabs button").forEach(b=>b.addEventListener("click",()=>{
+ if(b.dataset.t==="map")setTimeout(initLiveMap,60);}));
+$("myloc").onclick=()=>{navigator.geolocation.getCurrentPosition(p=>{
+ if(!liveMap)initLiveMap();
+ const pos=[p.coords.latitude,p.coords.longitude];
+ L.circleMarker(pos,{radius:9,color:"#fff",weight:3,fillColor:"#137333",fillOpacity:1}).addTo(liveMap).bindPopup("You are here").openPopup();
+ liveMap.setView(pos,13);},
+ e=>{$("mapout").textContent="Location permission denied — map still shows live operators.";});};
+let sharing=false,shareTimer=null,shareWatch=null,lastFix=null;
+async function sendFix(){
+ const ref=$("opref").value.trim().toUpperCase();
+ if(!ref||!lastFix)return;
+ await fetch("/api/v1/operator-location",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({operator_reference:ref,lat:lastFix.lat,lng:lastFix.lng,
+   heading:lastFix.heading,speed_mph:lastFix.speed,sharing:true})}).catch(()=>{});}
+$("sharebtn").onclick=()=>{
+ const out=$("shareout");out.style.display="block";
+ if(!sharing){
+  const ref=$("opref").value.trim().toUpperCase();
+  if(!/^RN-[A-Z0-9]{4,12}$/.test(ref)){out.textContent="Enter your operator reference first (e.g. RN-ABC123).";return;}
+  sharing=true;$("sharebtn").textContent="Stop sharing";
+  out.textContent="Sharing on — waiting for GPS fix…";
+  shareWatch=navigator.geolocation.watchPosition(p=>{
+   lastFix={lat:p.coords.latitude,lng:p.coords.longitude,heading:p.coords.heading,
+    speed:p.coords.speed!=null?Math.round(p.coords.speed*2.237):null};
+   out.innerHTML="<b style='color:var(--ok)'>Live.</b> Dispatch sees your exact position; customers see only an approximate area. Sending every 20 seconds.";
+   sendFix();},
+   e=>{out.textContent="Location permission needed to share ("+e.message+").";},
+   {enableHighAccuracy:true,maximumAge:5000});
+  shareTimer=setInterval(sendFix,20000);
+ }else{
+  sharing=false;$("sharebtn").textContent="Start sharing";
+  if(shareWatch!=null)navigator.geolocation.clearWatch(shareWatch);
+  clearInterval(shareTimer);
+  const ref=$("opref").value.trim().toUpperCase();
+  fetch("/api/v1/operator-location",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({operator_reference:ref,sharing:false})}).catch(()=>{});
+  out.textContent="Sharing off — you are off the live map.";}};
+
+</script></body></html>
+"""
+
+
+# --------------------------------------------------------------------------
+# Live operator locations (opt-in) + driver navigation
+# Privacy: public feed is snapped to a ~1km grid with no name/phone/plate.
+# Exact positions are dispatch-only (API key). In-memory with 10-min TTL:
+# a restart simply clears the map until operators share again.
+# --------------------------------------------------------------------------
+import re as _re
+import threading as _threading
+
+LOCATION_TTL_SECONDS = 600
+_operator_locations: dict[str, dict[str, Any]] = {}
+_location_lock = _threading.Lock()
+_OPERATOR_REF_RE = _re.compile(r"^RN-[A-Za-z0-9]{4,12}$")
+
+
+def _approx_coord(value: float, step: float) -> float:
+    """Snap to centre of a ~1km grid cell (lat step .01, lng step .015 at UK lat)."""
+    return round(math.floor(value / step) * step + step / 2, 5)
+
+
+def _area_label(lat: float, lng: float) -> str:
+    towns = [("Slough", 51.510, -0.595), ("Windsor", 51.483, -0.604),
+             ("Maidenhead", 51.522, -0.719), ("Reading", 51.454, -0.978),
+             ("Bracknell", 51.416, -0.754), ("High Wycombe", 51.628, -0.748),
+             ("Uxbridge", 51.546, -0.478), ("Heathrow", 51.470, -0.454)]
+    best, best_d = None, 1e9
+    for name, tlat, tlng in towns:
+        d = haversine_miles(lat, lng, tlat, tlng)
+        if float(d) < best_d:
+            best, best_d = name, float(d)
+    if best and best_d <= 8:
+        return best + " area"
+    return "Berkshire area" if 51.2 < lat < 51.8 and -1.3 < lng < -0.2 else "Outside launch patch"
+
+
+def _prune_locations(now: Optional[float] = None) -> None:
+    now = now if now is not None else _time.time()
+    stale = [k for k, v in _operator_locations.items()
+             if now - v["updated_at_epoch"] > LOCATION_TTL_SECONDS]
+    for k in stale:
+        _operator_locations.pop(k, None)
+
+
+class OperatorLocationIn(BaseModel):
+    operator_reference: str = Field(min_length=4, max_length=20)
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    heading: Optional[float] = Field(default=None, ge=0, lt=360)
+    speed_mph: Optional[float] = Field(default=None, ge=0, le=200)
+    status: str = Field(default="available", max_length=20)
+    sharing: bool = True
+
+
+NAVIGATE_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — driver navigation</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--ink:#101c2a;--accent:#e8590c;--line:#d8dee6;--mut:#5a6a7a;--ok:#137333;--bad:#b3261e}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:#f4f6f9}
+header{background:#101c2a;color:#fff;padding:16px}.wrap{max-width:820px;margin:0 auto}
+.brand{font-weight:800;letter-spacing:.08em}.brand span{color:#ffb37a}
+h1{font-size:24px;margin:8px 0 4px}.sub{color:#c7d2df;font-size:14px;line-height:1.5;margin:0}
+main{padding:14px 14px 40px}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px}
+label{display:block;font-size:13.5px;font-weight:600;margin:10px 0 4px}
+input{width:100%;padding:12px;border:1px solid var(--line);border-radius:9px;font-size:16px}
+button.act{width:100%;padding:14px;margin-top:12px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-size:16px;font-weight:700;cursor:pointer}
+button.alt{background:var(--ink)}
+#map{height:46vh;min-height:300px;border-radius:12px;border:1px solid var(--line);z-index:0}
+.dash{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+.dash div{background:#101c2a;color:#fff;border-radius:12px;padding:10px;text-align:center}
+.dash b{display:block;font-size:24px}.dash span{font-size:11px;color:#c7d2df}
+.dash .over b{color:#ff8a80}
+.alert{display:none;border-radius:10px;padding:12px 14px;margin-top:12px;font-size:15px;line-height:1.5}
+.alert.warn{display:block;background:#fff4ec;border:1px solid #f3c9a8;color:#5c3a1e}
+.alert.bad{display:block;background:#fdecea;border:1px solid #f2b8b5;color:#7a1a15}
+ol.turns{margin:8px 0;padding-left:22px;line-height:1.7;font-size:15px}
+.small{font-size:12.5px;color:var(--mut);line-height:1.55}
+@media(max-width:560px){.dash{grid-template-columns:1fr 1fr}}
+</style></head><body>
+<header><div class="wrap"><div class="brand">RESCUE <span>NOW</span></div>
+<h1>Driver navigation</h1>
+<p class="sub">Free routing (OSRM + OpenStreetMap). Live GPS speed, ETA, distance left, speed-limit and camera alerts where OpenStreetMap has the data. <b>Always obey the actual signs and limits on the road</b> — map data can be incomplete or out of date, and you are responsible for your driving.</p>
+</div></header>
+<main><div class="wrap">
+<div class="card">
+<label for="dest">Destination — postcode, address, or lat,lng</label>
+<input id="dest" placeholder="e.g. SL2 5HG or 51.5105,-0.5950" autocomplete="off">
+<button class="act" id="go">Navigate</button>
+<button class="act alt" id="recalc" style="display:none">Recalculate route from my position</button>
+<div class="alert" id="alert"></div>
+<div class="dash">
+<div id="d-speed"><b id="speed">–</b><span>mph (GPS)</span></div>
+<div id="d-limit"><b id="limit">?</b><span>speed limit (OSM)</span></div>
+<div><b id="eta">–</b><span>ETA remaining</span></div>
+<div><b id="dist">–</b><span>miles remaining</span></div>
+</div>
+<p class="small" id="status">Tap Navigate — we&rsquo;ll ask for your location, find the destination, and plot the route. Speed cameras on the route (from OpenStreetMap) are marked 📷 with a warning as you approach.</p>
+</div>
+<div class="card"><div id="map"></div>
+<p class="small">Map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · Routing by <a href="https://project-osrm.org">OSRM</a> · Geocoding by Nominatim · Speed limits &amp; cameras from OpenStreetMap via Overpass — coverage varies and may be outdated. Never use this while driving unsafely; set it up before you move.</p></div>
+<div class="card"><h2 style="margin:0 0 6px;font-size:17px">Turns</h2><ol class="turns" id="turns"><li>Route turns will appear here.</li></ol></div>
+</div></main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const map=L.map("map").setView([51.5105,-0.5950],12);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap contributors"}).addTo(map);
+let me=null,meMarker=null,destLatLng=null,routeLine=null,routeCoords=[],cum=[],totalDist=0,totalDur=0,cameras=[],camMarkers=[],alerted=new Set(),lastPos=null,lastLimitCheck=0,limitMph=null,watchId=null;
+function hav(a,b){const R=3958.8,dLa=(b[0]-a[0])*Math.PI/180,dLo=(b[1]-a[1])*Math.PI/180;
+ const h=Math.sin(dLa/2)**2+Math.cos(a[0]*Math.PI/180)*Math.cos(b[0]*Math.PI/180)*Math.sin(dLo/2)**2;
+ return 2*R*Math.asin(Math.sqrt(h));}
+function fmtEta(s){if(!isFinite(s))return "–";const m=Math.round(s/60);
+ const arr=new Date(Date.now()+s*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
+ return m<60?m+" min ("+arr+")":Math.floor(m/60)+"h "+(m%60)+"m ("+arr+")";}
+function showAlert(msg,cls){const a=$("alert");a.textContent=msg;a.className="alert "+(cls||"warn");}
+async function geocode(q){
+ const m=q.match(/^(-?\\d+\\.\\d+)\\s*,\\s*(-?\\d+\\.\\d+)$/);
+ if(m)return{lat:+m[1],lng:+m[2],label:q};
+ const r=await fetch("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=gb&q="+encodeURIComponent(q),
+  {headers:{"Accept":"application/json"}});
+ const d=await r.json();
+ if(!d.length)throw new Error("Destination not found — check the postcode/address.");
+ return{lat:+d[0].lat,lng:+d[0].lon,label:d[0].display_name};}
+async function route(){
+ if(!me||!destLatLng)return;
+ const url="https://router.project-osrm.org/route/v1/driving/"+me[1]+","+me[0]+";"+destLatLng[1]+","+destLatLng[0]
+  +"?overview=full&geometries=geojson&steps=true";
+ const r=await fetch(url);const d=await r.json();
+ if(d.code!=="Ok"||!d.routes.length)throw new Error("No driving route found.");
+ const rt=d.routes[0];totalDist=rt.distance/1609.34;totalDur=rt.duration;
+ routeCoords=rt.geometry.coordinates.map(c=>[c[1],c[0]]);
+ cum=[0];for(let i=1;i<routeCoords.length;i++)cum.push(cum[i-1]+hav(routeCoords[i-1],routeCoords[i]));
+ if(routeLine)routeLine.remove();
+ routeLine=L.polyline(routeCoords,{color:"#e8590c",weight:5}).addTo(map);
+ map.fitBounds(routeLine.getBounds(),{padding:[30,30]});
+ const turns=[];
+ rt.legs.forEach(leg=>leg.steps.forEach(st=>{
+  const man=st.maneuver||{};let t=(man.type||"")+(man.modifier?" "+man.modifier:"");
+  if(st.name)t+=" onto "+st.name;
+  turns.push(t.charAt(0).toUpperCase()+t.slice(1)+" — "+(st.distance/1609.34).toFixed(1)+" mi");}));
+ $("turns").innerHTML=turns.map(t=>"<li>"+t+"</li>").join("");
+ $("status").textContent="Route: "+totalDist.toFixed(1)+" miles, about "+fmtEta(totalDur)+". Cameras loading…";
+ loadCameras();updateProgress();}
+async function loadCameras(){
+ camMarkers.forEach(m=>m.remove());camMarkers=[];cameras=[];alerted.clear();
+ if(!routeCoords.length)return;
+ const lats=routeCoords.map(c=>c[0]),lngs=routeCoords.map(c=>c[1]);
+ const bbox=[Math.min(...lats)-0.01,Math.min(...lngs)-0.015,Math.max(...lats)+0.01,Math.max(...lngs)+0.015].join(",");
+ const q="[out:json][timeout:25];node[\"highway\"=\"speed_camera\"]("+bbox+");out body;";
+ try{const r=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:"data="+encodeURIComponent(q)});
+  const d=await r.json();
+  cameras=(d.elements||[]).map(e=>({id:e.id,lat:e.lat,lng:e.lon,maxspeed:(e.tags||{}).maxspeed||null}));
+  cameras.forEach(c=>{const mk=L.marker([c.lat,c.lng],{icon:L.divIcon({className:"",html:"<div style='font-size:20px'>📷</div>",iconSize:[24,24]})})
+   .addTo(map).bindPopup("Speed camera (OpenStreetMap)"+(c.maxspeed?" — limit "+c.maxspeed:"")+". Data may be incomplete/outdated.");
+   camMarkers.push(mk);});
+  $("status").textContent="Route: "+totalDist.toFixed(1)+" miles, about "+fmtEta(totalDur)+". "+cameras.length+" camera(s) marked from OpenStreetMap (may be incomplete).";
+ }catch(e){$("status").textContent="Route ready. Camera data unavailable right now — obey signs and limits.";}}
+async function checkLimit(){
+ if(!me||Date.now()-lastLimitCheck<15000)return;lastLimitCheck=Date.now();
+ const q="[out:json][timeout:15];way(around:35,"+me[0]+","+me[1]+")[\"highway\"][\"maxspeed\"];out tags 5;";
+ try{const r=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:"data="+encodeURIComponent(q)});
+  const d=await r.json();const el=(d.elements||[])[0];
+  if(!el){limitMph=null;$("limit").textContent="?";return;}
+  const raw=String(el.tags.maxspeed).trim().toLowerCase();
+  if(raw.includes("national")){limitMph=null;$("limit").textContent="NSL";}
+  else{const n=parseFloat(raw);limitMph=raw.includes("km")?Math.round(n*0.621):n;$("limit").textContent=limitMph;}
+ }catch(e){limitMph=null;$("limit").textContent="?";}}
+function updateProgress(){
+ if(!me||!routeCoords.length)return;
+ let bi=0,bd=1e9;
+ routeCoords.forEach((c,i)=>{const d=hav(me,c);if(d<bd){bd=d;bi=i;}});
+ const remaining=Math.max(0,totalDist-cum[bi]);
+ $("dist").textContent=remaining.toFixed(1);
+ $("eta").textContent=fmtEta(totalDist?totalDur*remaining/totalDist:0);
+ if(bd>0.1){showAlert("You look off-route ("+bd.toFixed(1)+" mi from the line). Tap Recalculate when safe.","warn");
+  $("recalc").style.display="block";}
+ else{$("recalc").style.display="none";if($("alert").className.includes("warn"))$("alert").className="alert";}
+ cameras.forEach(c=>{const d=hav(me,[c.lat,c.lng]);
+  if(d<0.3&&!alerted.has(c.id)){alerted.add(c.id);
+   showAlert("📷 Speed camera ahead within "+Math.round(d*1760)+" yards (OpenStreetMap data — may be incomplete). Check your speed and the signs.","warn");}});}
+function onPos(p){
+ const now=Date.now();const pos=[p.coords.latitude,p.coords.longitude];
+ let mph=null;
+ if(p.coords.speed!=null&&p.coords.speed>=0)mph=p.coords.speed*2.237;
+ else if(lastPos){const dt=(now-lastPos.t)/3600000;if(dt>0)mph=hav(lastPos.pos,pos)/dt;}
+ lastPos={pos:pos,t:now};me=pos;
+ if(!meMarker)meMarker=L.circleMarker(pos,{radius:9,color:"#fff",weight:3,fillColor:"#e8590c",fillOpacity:1}).addTo(map);
+ else meMarker.setLatLng(pos);
+ $("speed").textContent=mph==null?"–":Math.round(mph);
+ const over=limitMph&&mph!=null&&mph>limitMph+2;
+ $("d-speed").className=over?"over":"";
+ if(over)showAlert("⚠️ "+Math.round(mph)+" mph in a "+limitMph+" mph limit (OpenStreetMap). Slow down — the signs on the road are what count.","bad");
+ checkLimit();updateProgress();}
+$("go").onclick=async()=>{
+ const q=$("dest").value.trim();if(!q){showAlert("Enter a destination postcode or address.","warn");return;}
+ $("status").textContent="Finding destination and your position…";
+ try{const g=await geocode(q);destLatLng=[g.lat,g.lng];
+  L.marker(destLatLng).addTo(map).bindPopup(g.label).openPopup();
+  if(watchId!=null)navigator.geolocation.clearWatch(watchId);
+  watchId=navigator.geolocation.watchPosition(async p=>{const first=!me;onPos(p);
+    if(first){try{await route();}catch(e){showAlert(e.message,"warn");}}},
+   e=>showAlert("Location permission needed for navigation ("+e.message+").","bad"),
+   {enableHighAccuracy:true,maximumAge:2000,timeout:15000});
+ }catch(e){showAlert(e.message,"warn");}};
+$("recalc").onclick=async()=>{try{await route();showAlert("Route recalculated.","warn");}catch(e){showAlert(e.message,"warn");}};
 </script></body></html>
 """
 
@@ -2067,10 +2356,10 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.7.0",
+            "version": "1.8.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation"],
         }
 
     @app.get("/app", tags=["health"])
@@ -2785,6 +3074,69 @@ def create_app(store: Any = None) -> FastAPI:
             view["reference"] = ref or ("RNJ-" + job["id"].replace("-", "")[:6].upper())
             items.append(view)
         return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+    # -- live operator locations + navigation -------------------------------
+    @app.post("/api/v1/operator-location", tags=["drivers"])
+    def post_operator_location(body: OperatorLocationIn) -> dict[str, Any]:
+        """Opt-in operator location sharing. Public feed stays approximate."""
+        ref = body.operator_reference.strip().upper()
+        if not _OPERATOR_REF_RE.match(ref):
+            raise HTTPException(status_code=422, detail="operator_reference must look like RN-XXXXXX")
+        with _location_lock:
+            _prune_locations()
+            if not body.sharing:
+                _operator_locations.pop(ref, None)
+                return {"sharing": False, "operator_reference": ref}
+            if body.lat is None or body.lng is None:
+                raise HTTPException(status_code=422, detail="lat and lng are required while sharing")
+            if body.status not in ("available", "busy", "en_route"):
+                raise HTTPException(status_code=422, detail="status must be available, busy or en_route")
+            _operator_locations[ref] = {
+                "lat": body.lat, "lng": body.lng, "heading": body.heading,
+                "speed_mph": body.speed_mph, "status": body.status,
+                "updated_at_epoch": _time.time(), "updated_at": _now_iso(),
+            }
+        return {"sharing": True, "operator_reference": ref,
+                "public_area": _area_label(body.lat, body.lng),
+                "note": "Customers see only an approximate ~1km area; exact position is dispatch-only."}
+
+    @app.get("/api/v1/operators-live", tags=["drivers"])
+    def operators_live_public() -> dict[str, Any]:
+        """Public approximate operator areas. No names, phones or plates, ever."""
+        with _location_lock:
+            _prune_locations()
+            items = list(_operator_locations.values())
+        operators, by_area = [], {}
+        for v in items:
+            area = _area_label(v["lat"], v["lng"])
+            by_area[area] = by_area.get(area, 0) + 1
+            operators.append({
+                "approx_lat": _approx_coord(v["lat"], 0.01),
+                "approx_lng": _approx_coord(v["lng"], 0.015),
+                "area": area, "status": v["status"],
+            })
+        return {"count": len(operators), "by_area": by_area, "operators": operators,
+                "privacy": "Approximate ~1km areas only; exact locations are dispatch-only.",
+                "empty_message": ("Operators joining — coverage building."
+                                  if not operators else None)}
+
+    @app.get("/api/v1/operators-live/exact", tags=["drivers"],
+             dependencies=[Depends(require_api_key)])
+    def operators_live_exact() -> dict[str, Any]:
+        """Dispatch-only exact operator positions."""
+        with _location_lock:
+            _prune_locations()
+            items = {k: dict(v) for k, v in _operator_locations.items()}
+        return {"count": len(items), "operators": [
+            {"operator_reference": ref, **{k: v[k] for k in
+             ("lat", "lng", "heading", "speed_mph", "status", "updated_at")}}
+            for ref, v in items.items()]}
+
+    @app.get("/navigate", tags=["health"], include_in_schema=False)
+    def navigate_page() -> Any:
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse(NAVIGATE_HTML)
 
     # -- stats ---------------------------------------------------------------------
     @app.get("/stats", tags=["stats"], dependencies=[Depends(require_api_key)])
