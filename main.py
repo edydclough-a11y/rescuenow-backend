@@ -79,6 +79,7 @@ payments table already carries provider fields for it.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -1081,6 +1082,10 @@ class RescueRequestIn(BaseModel):
     distance_miles: float = Field(ge=0, le=2000)
     scheduled_at: Optional[datetime] = None
     issue_description: Optional[str] = Field(default=None, max_length=2000)
+    # Mandatory photo evidence (Mario, 15 Dec 2026): at least one photo of
+    # the vehicle/event, AI-described into issue_description, client-edited.
+    photo_count: int = Field(default=0, ge=0, le=4)
+    photo_described: bool = False
     # Triage — honest answers protect the customer's price (misdescription
     # triggers the £75 attendance fee, stated on the page).
     rolls_freely: Optional[bool] = None
@@ -1129,6 +1134,73 @@ class PaymentIn(BaseModel):
     tip_pence: int = Field(default=0, ge=0, le=1_000_000)
     provider_payment_intent_id: Optional[str] = Field(default=None, max_length=200)
     refunded_pence: int = Field(default=0, ge=0, le=10_000_000)
+
+
+
+class PhotoIn(BaseModel):
+    mime_type: str = Field(max_length=40)
+    data_base64: str = Field(min_length=100, max_length=6_000_000)
+
+
+class PhotoDescribeIn(BaseModel):
+    photos: list[PhotoIn] = Field(min_length=1, max_length=4)
+    context: Optional[str] = Field(default=None, max_length=500)
+
+
+class PhotoDescribeOut(BaseModel):
+    vehicle_identification: str = ""
+    registration_visible: Optional[str] = None
+    damage_description: str = ""
+    event_description: str = ""
+    safety_notes: str = ""
+    suggested_description: str = ""
+    confidence: str = "low"
+    uncertainties: list[str] = Field(default_factory=list)
+
+
+PHOTO_MIMES = ("image/jpeg", "image/png", "image/webp")
+_photo_rate: dict[str, list[float]] = {}
+
+
+def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) -> PhotoDescribeOut:
+    """Gemini Flash multimodal. Honest AI: visible evidence only."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(status_code=503, detail={
+            "error": "photo_ai_unavailable",
+            "message": "Photo description is not switched on yet — your photo is still required; please type the description yourself and dispatch will check it against your photo."})
+    prompt = (
+        "You describe a vehicle recovery/breakdown event from customer photos for Rescue Now dispatch. "
+        "Return ONLY JSON with keys: vehicle_identification (make/model/body/colour if visible, else 'not identifiable'), "
+        "registration_visible (exact plate text ONLY if clearly legible, else null — never guess characters), "
+        "damage_description (visible damage only), event_description (situation: where vehicle is, road/car park/driveway, "
+        "access, loading obstacles, location clues visible), safety_notes (visible hazards), "
+        "suggested_description (one ready-to-send paragraph combining identification, damage, situation and access, "
+        "written as the customer), confidence (high|medium|low), uncertainties (list of what cannot be seen/confirmed). "
+        "Rules: describe ONLY what is visible. Never invent registration, damage, cause of breakdown, or location. "
+        "If unsure, say so in uncertainties and lower confidence."
+        + (f" Customer context: {context}" if context else ""))
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    for ph in photos:
+        parts.append({"inline_data": {"mime_type": ph.mime_type, "data": ph.data_base64}})
+    import httpx
+    try:
+        r = httpx.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={"contents": [{"parts": parts}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}},
+            timeout=45)
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return PhotoDescribeOut.model_validate(json.loads(text))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("photo-describe vision call failed")
+        raise HTTPException(status_code=502, detail={
+            "error": "photo_ai_failed",
+            "message": "We could not describe that photo automatically — your photo is still required; please type the description yourself."})
 
 
 RESCUE_REQUEST_PAGE_HTML = """<!DOCTYPE html>
@@ -1216,7 +1288,13 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <label>Is it in a multi-storey or underground car park?</label><div class="tri" data-k="multistorey_or_underground"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
   <label>Do you have the keys?</label><div class="tri" data-k="has_keys"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
   <label>Any accident damage affecting loading?</label><div class="tri" data-k="accident_damage_affects_loading"><button type="button" data-v="true">Yes</button><button type="button" data-v="false">No</button></div>
-  <label for="issue">What happened? (optional)</label><textarea id="issue" rows="3" placeholder="e.g. clutch gone, stuck in 2nd, safe on a side street"></textarea>
+  <h2>Photo of your vehicle — required *</h2>
+  <p class="small">Take or upload 1–4 clear photos of the vehicle and where it is. We describe the vehicle, damage and situation from your photo and put it in the description box for you — check it, correct anything wrong, and add anything missing. No photo, no booking: it protects your fixed price.</p>
+  <input id="photos" type="file" accept="image/*" capture="environment" multiple>
+  <div id="thumbs" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"></div>
+  <button type="button" id="analyse" style="width:100%;padding:13px;margin-top:10px;border:0;border-radius:10px;background:var(--ink);color:#fff;font-size:16px;font-weight:700;cursor:pointer">📸 Describe my vehicle from photo</button>
+  <div class="small" id="photostatus"></div>
+  <label for="issue">Description — from your photo, edit freely *</label><textarea id="issue" rows="4" placeholder="Your photo description will appear here. Add anything it missed: what happened, keys, access, exact spot."></textarea>
   <h2>Your details</h2>
   <label for="name">Full name *</label><input id="name" autocomplete="name" required>
   <label for="phone">Mobile *</label><input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="07…" required>
@@ -1241,8 +1319,36 @@ async function quote(){const m=parseFloat(document.getElementById("miles").value
  document.getElementById("qdetail").textContent="Fixed price for "+m+" miles. Dispatch confirms the exact distance and price by phone before dispatch.";}
 document.getElementById("miles").addEventListener("change",quote);
 document.getElementById("vclass").addEventListener("change",quote);
+
+let photoData=[];let photoDescribed=false;
+async function resizePhoto(file){return new Promise((res,rej)=>{const img=new Image();const url=URL.createObjectURL(file);
+ img.onload=()=>{const scale=Math.min(1,1280/Math.max(img.width,img.height));const c=document.createElement("canvas");
+ c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext("2d").drawImage(img,0,0,c.width,c.height);
+ URL.revokeObjectURL(url);res(c.toDataURL("image/jpeg",0.82));};img.onerror=rej;img.src=url;});}
+document.getElementById("photos").addEventListener("change",async e=>{
+ const files=[...e.target.files].slice(0,4);photoData=[];photoDescribed=false;
+ const th=document.getElementById("thumbs");th.innerHTML="";
+ for(const f of files){try{const d=await resizePhoto(f);photoData.push(d);
+  const im=document.createElement("img");im.src=d;im.style.cssText="width:76px;height:76px;object-fit:cover;border-radius:9px;border:1px solid var(--line)";th.appendChild(im);}catch(_){}}
+ document.getElementById("photostatus").textContent=photoData.length?photoData.length+" photo(s) ready — tap Describe, then check the description.":"";});
+document.getElementById("analyse").addEventListener("click",async()=>{
+ const st=document.getElementById("photostatus");
+ if(!photoData.length){st.textContent="Add at least one photo first — a photo is required.";return;}
+ st.textContent="Describing your vehicle from the photo…";
+ try{const r=await fetch("/api/v1/photo-describe",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({photos:photoData.map(d=>({mime_type:"image/jpeg",data_base64:d.split(",")[1]}))})});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){st.textContent=(d.detail&&d.detail.message)||"Photo description unavailable — please type the description yourself; your photo is still attached to the request.";return;}
+ const issue=document.getElementById("issue");
+ issue.value=d.suggested_description||[d.vehicle_identification,d.damage_description,d.event_description].filter(Boolean).join(". ");
+ if(d.registration_visible&&!document.getElementById("reg").value)document.getElementById("reg").value=d.registration_visible;
+ photoDescribed=true;
+ st.textContent="Done ("+(d.confidence||"")+" confidence). Check it carefully — correct anything wrong and add anything missing."+(d.safety_notes?" Safety: "+d.safety_notes:"")+((d.uncertainties&&d.uncertainties.length)?" Not visible: "+d.uncertainties.join("; "):"");
+ }catch(_){st.textContent="Photo description unavailable — please type the description yourself.";}});
 document.getElementById("f").addEventListener("submit",async e=>{e.preventDefault();
  const err=document.getElementById("err");err.style.display="none";
+ if(!photoData.length){err.textContent="A photo of your vehicle is required — take or upload at least one photo above, then tap Describe.";err.style.display="block";document.getElementById("photos").scrollIntoView({behavior:"smooth"});return;}
+ if(!document.getElementById("issue").value.trim()){err.textContent="Please add a description — tap Describe my vehicle from photo, then check and edit it.";err.style.display="block";return;}
  const sched=document.getElementById("sched").value;
  const body={name:document.getElementById("name").value.trim(),phone:document.getElementById("phone").value.trim(),
  email:document.getElementById("email").value.trim()||null,request_type:rtype,job_type:document.getElementById("jtype").value,
@@ -1250,7 +1356,7 @@ document.getElementById("f").addEventListener("submit",async e=>{e.preventDefaul
  pickup_location:document.getElementById("pickup").value.trim(),pickup_postcode:document.getElementById("ppost").value.trim()||null,
  dropoff_location:document.getElementById("dropoff").value.trim(),dropoff_postcode:document.getElementById("dpost").value.trim()||null,
  distance_miles:parseFloat(document.getElementById("miles").value),scheduled_at:rtype==="planned"&&sched?new Date(sched).toISOString():null,
- issue_description:document.getElementById("issue").value.trim()||null,consent:document.getElementById("consent").checked,
+ issue_description:document.getElementById("issue").value.trim()||null,photo_count:photoData.length,photo_described:photoDescribed,consent:document.getElementById("consent").checked,
  website:document.getElementById("website").value||null,...tri};
  const r=await fetch("/rescue-requests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
  const d=await r.json().catch(()=>({}));
@@ -1832,10 +1938,10 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.6.0",
+            "version": "1.7.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe"],
         }
 
     @app.get("/app", tags=["health"])
@@ -2411,6 +2517,32 @@ def create_app(store: Any = None) -> FastAPI:
 
         return HTMLResponse(RESCUE_REQUEST_PAGE_HTML)
 
+    @app.post("/api/v1/photo-describe", tags=["jobs"])
+    def photo_describe(body: PhotoDescribeIn, request: Request) -> dict[str, Any]:
+        """Public, rate-limited: AI description from mandatory customer photos."""
+        ip = request.client.host if request.client else "unknown"
+        now = _time.time()
+        hits = [t for t in _photo_rate.get(ip, []) if now - t < 3600]
+        if len(hits) >= 10:
+            raise HTTPException(status_code=429, detail={
+                "error": "rate_limited",
+                "message": "Too many photo descriptions — please type the description yourself; your photo is still required."})
+        hits.append(now); _photo_rate[ip] = hits
+        total = 0
+        for ph in body.photos:
+            if ph.mime_type not in PHOTO_MIMES:
+                raise HTTPException(status_code=422, detail="photos must be JPEG, PNG or WebP")
+            try:
+                raw = base64.b64decode(ph.data_base64, validate=True)
+            except Exception:
+                raise HTTPException(status_code=422, detail="photo data is not valid base64")
+            if len(raw) > 4_000_000:
+                raise HTTPException(status_code=413, detail="each photo must be under 4 MB")
+            total += len(raw)
+        if total > 12_000_000:
+            raise HTTPException(status_code=413, detail="photos total over 12 MB")
+        return call_gemini_photo_describe(body.photos, body.context).model_dump()
+
     @app.post("/rescue-requests", tags=["jobs"], status_code=201)
     def create_rescue_request(body: RescueRequestIn) -> dict[str, Any]:
         if body.website:
@@ -2421,6 +2553,8 @@ def create_app(store: Any = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="request_type must be emergency or planned")
         if body.job_type not in JOB_TYPES:
             raise HTTPException(status_code=422, detail=f"job_type must be one of {JOB_TYPES}")
+        if body.photo_count < 1:
+            raise HTTPException(status_code=422, detail="a photo of your vehicle is required — take or upload at least one photo so dispatch can verify the vehicle and condition")
         if body.request_type == "planned" and body.scheduled_at is None:
             raise HTTPException(status_code=422, detail="planned movements need a date and time")
         digits = _normalise_phone(body.phone)
@@ -2466,7 +2600,7 @@ def create_app(store: Any = None) -> FastAPI:
             "event_type": "status_change", "from_status": "quoted", "to_status": "requested",
             "lat": None, "lng": None,
             "metadata": {"source": "request-rescue-page", "reference": reference,
-                         "request_type": body.request_type, "triage": triage},
+                         "request_type": body.request_type, "triage": triage, "photo_count": body.photo_count, "photo_described": body.photo_described},
             "created_at": _now_iso(),
         })
         return {

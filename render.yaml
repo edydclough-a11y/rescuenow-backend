@@ -11,3 +11,5 @@ services:
         sync: false
       - key: RESCUENOW_API_KEY
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false

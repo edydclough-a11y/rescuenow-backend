@@ -452,7 +452,7 @@ RESCUE = {
     "vehicle_registration": "AB12 CDE",
     "pickup_location": "Test Street, Slough", "pickup_postcode": "SL2 5HG",
     "dropoff_location": "Test Garage, Windsor", "dropoff_postcode": "SL4 1AA",
-    "distance_miles": 17.5, "issue_description": "Clutch gone",
+    "distance_miles": 17.5, "issue_description": "Clutch gone", "photo_count": 2, "photo_described": True,
     "rolls_freely": True, "wheels_attached": True,
     "multistorey_or_underground": False, "has_keys": True,
     "accident_damage_affects_loading": False, "consent": True,
@@ -570,3 +570,43 @@ def test_root_html_for_browsers_json_for_api(client):
     assert html.status_code == 200 and "RESCUE" in html.text
     api = client.get("/")
     assert api.json()["status"] == "ok"
+
+
+# --- mandatory photo description -------------------------------------------
+import base64 as _b64
+import main as _main
+
+_PHOTO = {"mime_type": "image/jpeg",
+          "data_base64": _b64.b64encode(b"\xff\xd8\xff" + b"x" * 200).decode()}
+
+
+def test_photo_describe_mocked_vision(client, monkeypatch):
+    monkeypatch.setattr(_main, "call_gemini_photo_describe", lambda photos, ctx: _main.PhotoDescribeOut(
+        vehicle_identification="Blue Ford Focus hatchback", registration_visible="AB12 CDE",
+        damage_description="Front bumper cracked", event_description="On a residential street",
+        safety_notes="Safe position", suggested_description="Blue Ford Focus AB12 CDE, front bumper cracked, on a residential street.",
+        confidence="high", uncertainties=["Cause of breakdown not visible"]))
+    r = client.post("/api/v1/photo-describe", json={"photos": [_PHOTO]})
+    assert r.status_code == 200, r.text
+    assert r.json()["registration_visible"] == "AB12 CDE"
+    assert "Ford Focus" in r.json()["suggested_description"]
+
+
+def test_photo_describe_validation_and_no_key(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert client.post("/api/v1/photo-describe", json={"photos": []}).status_code == 422
+    assert client.post("/api/v1/photo-describe",
+                       json={"photos": [dict(_PHOTO, mime_type="text/plain")]}).status_code == 422
+    r = client.post("/api/v1/photo-describe", json={"photos": [_PHOTO]})
+    assert r.status_code == 503
+    assert r.json()["detail"]["error"] == "photo_ai_unavailable"
+
+
+def test_rescue_request_photo_mandatory(client):
+    r = client.post("/rescue-requests", json=dict(RESCUE, photo_count=0, phone="07700 900458"))
+    assert r.status_code == 422
+    assert "photo" in r.json()["detail"]
+    page = client.get("/request-rescue")
+    for marker in ("Photo of your vehicle — required", "Describe my vehicle from photo",
+                   "photo_count", "capture=\"environment\""):
+        assert marker in page.text, marker
