@@ -35,7 +35,7 @@ Pricing (seeded rule "Launch default", all money in pence):
   (motorcycle £1.80, car £2.20, SUV/4x4 £2.60, van £2.90, motorhome £3.40);
   miles beyond 30 total at a reduced long-distance rate (car £1.60);
   +25% out-of-hours (20:00-06:00 Europe/London, or explicit flag);
-  £75 minimum fare; operator payout 80%, platform fee 20%;
+  £75 minimum fare; operator payout 75%, platform fee 25%;
   £25 cancellation fee once the operator is en route.
 
 Job lifecycle (matches the production DB trigger):
@@ -163,11 +163,29 @@ DEFAULT_PRICING_RULE: dict[str, Any] = {
     "ooh_uplift_pct": 25,
     "ooh_start": "20:00",
     "ooh_end": "06:00",
-    "driver_payout_pct": 80,
+    "driver_payout_pct": 75,
     "min_fare_pence": 7500,
     "cancellation_fee_pence": 2500,
     "waiting_fee_per_10min_pence": 1000,
     "is_active": True,
+}
+
+# Two tariffs (Mario, 15 Dec 2026, market-checked): emergency slightly
+# higher minimum, planned movements cheaper when booked ahead. Both 75/25
+# (operator/platform commercial commission split; no legal barrier).
+TARIFFS: dict[str, dict[str, Any]] = {
+    "emergency": {
+        "label": "Emergency rescue", "base_fee_pence": 7500, "min_fare_pence": 9000,
+        "per_mile_pence": {"motorcycle": 190, "car": 240, "suv_4x4": 280, "van": 310, "motorhome_large": 360},
+        "long_rate_pence": {"motorcycle": 140, "car": 170, "suv_4x4": 200, "van": 230, "motorhome_large": 270},
+        "ooh_uplift_pct": 25, "cancellation_fee_pence": 2500, "attendance_fee_pence": 9000,
+    },
+    "planned": {
+        "label": "Planned movement", "base_fee_pence": 5500, "min_fare_pence": 6500,
+        "per_mile_pence": {"motorcycle": 160, "car": 195, "suv_4x4": 235, "van": 260, "motorhome_large": 310},
+        "long_rate_pence": {"motorcycle": 115, "car": 140, "suv_4x4": 170, "van": 190, "motorhome_large": 225},
+        "ooh_uplift_pct": 15, "cancellation_fee_pence": 2000, "attendance_fee_pence": 6500,
+    },
 }
 
 
@@ -219,13 +237,16 @@ def compute_quote(
     distance_miles: Decimal,
     out_of_hours: bool,
     extras: Optional[list[dict[str, Any]]] = None,
+    tariff: str = "emergency",
 ) -> dict[str, Any]:
     """Itemised fare in pence. Pure function; the quotes table CHECKs
     (total = parts, payout + fee = total) hold by construction."""
     extras = list(extras or [])
-    base = int(rule["base_fee_pence"])
-    rate = int(rule["per_mile_pence"][vehicle_class])
-    long_rate = LONG_RATE_PENCE[vehicle_class]
+    t = TARIFFS.get(tariff, TARIFFS["emergency"])
+    tariff = tariff if tariff in TARIFFS else "emergency"
+    base = int(t["base_fee_pence"])
+    rate = int(t["per_mile_pence"][vehicle_class])
+    long_rate = int(t["long_rate_pence"][vehicle_class])
 
     charged = max(Decimal("0"), distance_miles - INCLUDED_MILES)
     tier1_miles = min(charged, TIER_BREAK_MILES - INCLUDED_MILES)
@@ -234,17 +255,17 @@ def compute_quote(
 
     extras_pence = sum(int(e["amount_pence"]) for e in extras)
     subtotal = base + mileage + extras_pence
-    uplift = _pence(Decimal(subtotal) * Decimal(str(rule["ooh_uplift_pct"])) / 100) if out_of_hours else 0
+    uplift = _pence(Decimal(subtotal) * Decimal(str(t["ooh_uplift_pct"])) / 100) if out_of_hours else 0
     total = subtotal + uplift
 
-    min_fare = int(rule["min_fare_pence"])
+    min_fare = int(t["min_fare_pence"])
     if total < min_fare:
         adjustment = min_fare - total
         extras.append({"label": "minimum_fare_adjustment", "amount_pence": adjustment})
         extras_pence += adjustment
         total = min_fare
 
-    payout = _pence(Decimal(total) * Decimal(str(rule["driver_payout_pct"])) / 100)
+    payout = _pence(Decimal(total) * Decimal(75) / 100)
     return {
         "vehicle_class": vehicle_class,
         "distance_miles": float(distance_miles),
@@ -263,7 +284,11 @@ def compute_quote(
         "total_pence": total,
         "driver_payout_pence": payout,
         "platform_fee_pence": total - payout,
-        "cancellation_fee_pence": int(rule["cancellation_fee_pence"]),
+        "cancellation_fee_pence": int(t["cancellation_fee_pence"]),
+        "attendance_fee_pence": int(t["attendance_fee_pence"]),
+        "tariff": tariff,
+        "tariff_label": t["label"],
+        "min_fare_pence": min_fare,
     }
 
 
@@ -970,6 +995,8 @@ class CustomerIn(BaseModel):
 
 
 class QuoteIn(BaseModel):
+    tariff: str = "emergency"  # emergency | planned
+    request_type: Optional[str] = None
     vehicle_class: str = "car"
     vehicle_type: Optional[str] = None  # alias sent by the FlutterFlow app
     distance_miles: Optional[float] = Field(default=None, ge=0, le=2000)
@@ -995,6 +1022,8 @@ class JobIn(BaseModel):
     vehicle_class: str = "car"
     vehicle_type: Optional[str] = None  # alias sent by the FlutterFlow app
     vehicle_registration: Optional[str] = Field(default=None, max_length=20)
+    tariff: str = "emergency"
+    request_type: Optional[str] = None
     job_type: str = "breakdown"
     pickup_location: Optional[str] = Field(default=None, max_length=300)
     dropoff_location: Optional[str] = Field(default=None, max_length=300)
@@ -1263,12 +1292,12 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
   <h1>Broken down? We&rsquo;ll come and get you.</h1>
   <p class="sub">Emergency vehicle rescue and planned vehicle movements across Slough &amp; Berkshire. Fixed, transparent prices — no membership, no call-centre runaround.</p>
   <div class="deal">
-    <div><b>£65</b><span>base price, first 5 miles included</span></div>
-    <div><b>£75</b><span>minimum fare — most local jobs land near it</span></div>
-    <div><b>£92.50</b><span>example: 17.5-mile car recovery, total</span></div>
+    <div><b>£90</b><span>emergency minimum, first 5 miles in £75 base</span></div>
+    <div><b>£65</b><span>planned movement minimum, booked ahead</span></div>
+    <div><b>£91.80</b><span>example: 12-mile emergency car recovery</span></div>
     <div><b>Fixed</b><span>price agreed before we dispatch — no surprises</span></div>
   </div>
-  <div class="assure"><b>Honest description, honest price.</b> Your price is based on the vehicle condition you describe below. If the vehicle differs materially on arrival we may re-quote; if the job cannot proceed because of misdescription, incorrect location or no-show, the £75 attendance fee applies. A £75 card pre-authorisation is taken when dispatch confirms your booking — it counts toward your job price.</div>
+  <div class="assure"><b>Honest description, honest price.</b> Your price is based on the vehicle condition you describe below. If the vehicle differs materially on arrival we may re-quote; if the job cannot proceed because of misdescription, incorrect location or no-show, the attendance fee applies (£90 emergency / £65 planned). A card pre-authorisation for that amount is taken when dispatch confirms your booking — it counts toward your job price.</div>
   <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>How Rescue Now works:</b> we are a booking and dispatch platform. Your recovery contract is with the independent operator who attends, and that operator is responsible for the recovery work and any damage arising from it. Rescue Now is not liable for disputes between customers and operators; we help by keeping the booking record, price agreement and arrival photos, and passing messages between you.</div>
 </div></header>
 <main><div class="wrap">
@@ -1327,10 +1356,10 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
 </div></main>
 <script>
 let rtype="emergency"; const tri={};
-document.querySelectorAll("#rtype button").forEach(b=>b.onclick=()=>{rtype=b.dataset.v;document.querySelectorAll("#rtype button").forEach(x=>x.classList.toggle("on",x===b));document.getElementById("schedwrap").style.display=rtype==="planned"?"block":"none";document.getElementById("go").textContent=rtype==="planned"?"Book my planned movement":"Request my rescue";});
+document.querySelectorAll("#rtype button").forEach(b=>b.onclick=()=>{rtype=b.dataset.v;document.querySelectorAll("#rtype button").forEach(x=>x.classList.toggle("on",x===b));document.getElementById("schedwrap").style.display=rtype==="planned"?"block":"none";document.getElementById("go").textContent=rtype==="planned"?"Book my planned movement":"Request my rescue";quote();});
 document.querySelectorAll(".tri").forEach(g=>{g.querySelectorAll("button").forEach(b=>b.onclick=()=>{tri[g.dataset.k]=b.dataset.v==="true";g.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));});});
 async function quote(){const m=parseFloat(document.getElementById("miles").value);if(isNaN(m)||m<0)return;
- const r=await fetch("/quotes",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({vehicle_class:document.getElementById("vclass").value,distance_miles:m})});
+ const r=await fetch("/quotes",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({vehicle_class:document.getElementById("vclass").value,distance_miles:m,tariff:rtype})});
  if(!r.ok)return;const d=await r.json();const q=d.quote||d;
  document.getElementById("qbox").style.display="block";
  document.getElementById("qtotal").textContent=q.total_gbp||("£"+(q.total_pence/100).toFixed(2));
@@ -1434,13 +1463,13 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
   <h1>Get paid to rescue.<br>Sign up in 2 minutes.</h1>
   <p class="sub">Recovery jobs around Slough &amp; Berkshire, sent to you by dispatch. No joining fee, no exclusivity — take jobs when you're free.</p>
   <div class="deal">
-    <div><b>80%</b><span>of every job price is yours, paid weekly</span></div>
-    <div><b>£74</b><span>example: a 17.5-mile car job pays you £74.00</span></div>
-    <div><b>£65</b><span>base price incl. first 5 miles, then per mile</span></div>
-    <div><b>£75</b><span>minimum fare on every job — no job pays less</span></div>
+    <div><b>75%</b><span>of every job price is yours, paid weekly</span></div>
+    <div><b>£67.50</b><span>minimum emergency job pays you £67.50 (75% of £90)</span></div>
+    <div><b>£75 / £55</b><span>emergency / planned base, first 5 miles included</span></div>
+    <div><b>£48.75</b><span>minimum planned job pays you £48.75 (75% of £65)</span></div>
   </div>
-  <div class="assure"><b>You won't drive out for nothing.</b> If a customer misdescribes the vehicle and the job can't be done, you still get the £75 attendance payment — <b>£60 to you</b> — backed by the customer's card pre-authorisation. Just send arrival photos showing the real condition.</div>
-  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>Independent operators:</b> you work as your own business — the recovery contract is between you and the customer, and you are responsible for the work and your insurance. Rescue Now provides bookings, fixed pricing and dispatch records; it is not liable for disputes between operators and customers, and the standard 80/20 split applies to every charge (jobs, cancellations and attendance fees alike) so the platform never subsidises a job.</div>
+  <div class="assure"><b>You won't drive out for nothing.</b> If a customer misdescribes the vehicle and the job can't be done, you still get the attendance payment — <b>£67.50 to you</b> on emergency jobs (£48.75 planned) — backed by the customer's card pre-authorisation. Just send arrival photos showing the real condition.</div>
+  <div class="assure" style="background:#eef2f7;border-color:#c4d0de;color:#33475e"><b>Independent operators:</b> you work as your own business — the recovery contract is between you and the customer, and you are responsible for the work and your insurance. Rescue Now provides bookings, fixed pricing and dispatch records; it is not liable for disputes between operators and customers, and the standard 75/25 split applies to every charge (jobs, cancellations and attendance fees alike) so the platform never subsidises a job.</div>
 </div></header>
 <main><div class="wrap">
   <div class="steps"><span><b>Step 1</b> — register here (2 min)</span><span><b>Step 2</b> — Mario messages you for licence + insurance photos</span></div>
@@ -1468,7 +1497,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     </div>
     <div class="row">
       <div><label for="payload">Max payload (kg)</label><input id="payload" type="number" min="1" placeholder="e.g. 3500"></div>
-      <div><label for="mot">MOT expiry</label><input id="mot" type="date"></div>
+      <div><label for="mot">MOT expiry (optional here)</label><input id="mot" type="date"></div>
     </div>
     <label>Kit on board</label>
     <div class="checks">
@@ -1478,6 +1507,13 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
       <label><input type="checkbox" id="skates"> Skates / dollies</label>
       <label><input type="checkbox" id="motorway"> Motorway work</label>
     </div>
+    <h2>The bare legal minimum — that's all we ask</h2>
+    <div class="assure" style="background:#eef7ee;border-color:#b7e2c2;color:#23402e;margin:0 0 6px">
+    <b>To be eligible you only need:</b><br>
+    ✓ Driving licence for your truck's weight (B up to 3,500kg · C1 to 7,500kg · C above; +E for heavier trailers)<br>
+    ✓ Motor insurance that covers hire-and-reward recovery work<br>
+    ✓ A roadworthy, taxed truck with valid MOT / annual test<br>
+    <span style="font-size:13px">That's it. No PAS 43, no IVR membership, no DBS, no joining fee — those are contract extras, not law. Vehicles-carried cover isn't a legal must either, but tell us your limit below: it decides which cars we can send you (and Mario may require it for higher-value jobs). Genuine breakdown recovery needs no operator licence; planned moves of vehicles that aren't broken down can need one if your truck is over 3,500kg — tell us if you hold one, and we'll only send planned work you're legal for.</span></div>
     <h2>Licence &amp; insurance</h2>
     <label>Licence categories</label>
     <div class="checks" id="cats">
@@ -1489,7 +1525,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
       <div><label for="licexp">Licence expiry</label><input id="licexp" type="date"></div>
       <div><label for="hrexp">Hire-and-reward insurance expiry</label><input id="hrexp" type="date"></div>
     </div>
-    <label for="carried">Vehicles-carried cover limit (£)</label><input id="carried" type="number" min="0" placeholder="e.g. 50000">
+    <label for="carried">Vehicles-carried cover limit (£) — optional, but helps us match jobs</label><input id="carried" type="number" min="0" placeholder="e.g. 50000">
     <div class="checks"><label><input type="checkbox" id="declare"> I hold hire-and-reward insurance for recovery work</label></div>
     <p class="hint">No documents, no dispatch — Mario checks your licence and insurance photos before your first job. That's what keeps the work legit for everyone.</p>
     <label for="invite">Invite code (only if Mario gave you one)</label><input id="invite" autocomplete="off">
@@ -1506,7 +1542,7 @@ OPERATOR_SIGNUP_HTML = """<!DOCTYPE html>
     <ol id="next" style="margin:0;padding-left:20px"></ol>
     <p class="hint" style="margin-top:12px">Keep your phone handy — Mario will message you on WhatsApp for your licence and insurance photos, usually the same day.</p>
   </section>
-  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: £65 base incl. first 5 miles, then per mile by vehicle, +25% out of hours (20:00–06:00), £75 minimum fare, £25 cancellation fee once you're en route. Operators keep 80%, paid weekly.</p>
+  <p class="foot">Rescue Now · Slough &amp; Berkshire launch patch · Prices: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, then per mile by vehicle, out-of-hours uplift, cancellation fee once you're en route. Operators keep 75%, paid weekly.</p>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
@@ -1573,7 +1609,7 @@ OPERATOR_DOCUMENTS_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><h1>Rescue Now — documents</h1><p>Upload your licence and insurance so we can verify and activate you for paid jobs.</p></header>
+<header><h1>Rescue Now — documents</h1><p>Just two things: licence + hire-and-reward insurance. That is the legal minimum — everything else is optional.</p></header>
 <main>
   <div class="card">
     <label for="ref">Your reference (e.g. RN-ABC123)</label>
@@ -1683,10 +1719,10 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <h1>Broken down in Slough or Berkshire? Fixed price. No membership.</h1>
 <p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. Launching in Slough &amp; Berkshire — we never claim coverage we don't have.</p>
 <div class="stats">
-<div><b>£65</b><span>base, first 5 miles included</span></div>
-<div><b>£75</b><span>minimum fare, most local jobs</span></div>
+<div><b>£90</b><span>emergency minimum fare</span></div>
+<div><b>£65</b><span>planned movement minimum</span></div>
 <div><b>Fixed</b><span>price before dispatch, no bidding</span></div>
-<div><b>80%</b><span>of every job to the operator</span></div>
+<div><b>75%</b><span>of every job to the operator</span></div>
 </div>
 <div class="cta"><a class="go" href="/request-rescue">Request rescue</a><a class="alt" href="/operator-signup">Drive with us</a></div>
 </div></header>
@@ -1698,15 +1734,16 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 
 <section class="panel on" id="p-quote">
 <div class="card"><h2>Instant fixed-price quote</h2>
-<p>Same pricing engine dispatch uses. £65 base including 5 miles, then per-mile by vehicle, cheaper long rate after 30 miles, +25% out of hours (20:00–06:00), £75 minimum.</p>
-<label>Vehicle</label><select id="qv"><option value="car">Car — £2.20/mile</option>
-<option value="suv_4x4">SUV / 4x4 — £2.60/mile</option><option value="van">Van — £2.90/mile</option>
-<option value="motorcycle">Motorcycle — £1.80/mile</option><option value="motorhome_large">Motorhome / large — £3.40/mile</option></select>
+<p>Same pricing engine dispatch uses. Emergency: £75 base incl. 5 miles, £90 minimum, +25% out of hours. Planned (booked ahead): £55 base, £65 minimum, cheaper per-mile. Cheaper long rate after 30 miles on both.</p>
+<label>Job type</label><select id="qt"><option value="emergency">Emergency — need rescue now</option><option value="planned">Planned movement — booked ahead, cheaper</option></select>
+<label>Vehicle</label><select id="qv"><option value="car">Car</option>
+<option value="suv_4x4">SUV / 4x4</option><option value="van">Van</option>
+<option value="motorcycle">Motorcycle</option><option value="motorhome_large">Motorhome / large</option></select>
 <label>Distance: <span id="qmiles">12</span> miles</label>
 <input type="range" id="qm" min="1" max="150" value="12">
 <div class="out" id="qout">Calculating…</div>
 <button class="act" onclick="location.href='/request-rescue'">Book at this price →</button>
-<p class="small">Dispatch confirms exact distance before sending an operator. Misdescription/no-show attendance fee £75; cancellation £25 once en route.</p></div>
+<p class="small">Dispatch confirms exact distance before sending an operator. Misdescription/no-show attendance fee £90 emergency / £65 planned; cancellation once en route £25 / £20.</p></div>
 <div class="grid">
 <a class="tile" href="/request-rescue"><b>Emergency rescue</b><span>Breakdown, no-start, accident damage.</span></a>
 <a class="tile" href="/request-rescue"><b>Planned movement</b><span>Auction, garage, buyer, non-runner moves.</span></a>
@@ -1744,7 +1781,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 
 <section class="panel" id="p-operators">
 <div class="card"><h2>Operator earnings calculator</h2>
-<p>80% of every charge — jobs, cancellations and attendance fees. Paid weekly. No subsidies, no surprises.</p>
+<p>75% of every charge — jobs, cancellations and attendance fees. Paid weekly. No subsidies, no surprises.</p>
 <label>Jobs per week: <span id="oj">8</span></label><input type="range" id="ojr" min="1" max="40" value="8">
 <label>Average job price £</label><input id="op" type="number" value="110">
 <div class="out" id="oout"></div>
@@ -1755,8 +1792,8 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <section class="panel" id="p-help">
 <div class="card"><h2>Questions, answered straight</h2>
 <details><summary>Is this breakdown-cover insurance?</summary><p>No. Rescue Now is a booking and dispatch platform, pay-per-job, no membership. The attending independent operator is responsible for the recovery work.</p></details>
-<details><summary>Why is the price fixed?</summary><p>Published tariff: £65 base incl. 5 miles, per-mile by vehicle, long rate after 30 miles, +25% 20:00–06:00, £75 minimum. No bidding, no waiting for quotes.</p></details>
-<details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the £75 attendance fee applies.</p></details>
+<details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes.</p></details>
+<details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the attendance fee applies (£90 emergency / £65 planned).</p></details>
 <details><summary>Where do you cover?</summary><p>Launching Slough &amp; Berkshire. Use the coverage checker; outside the patch, ask and we'll say honestly if we can help.</p></details>
 <details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
 </div></section>
@@ -1770,16 +1807,16 @@ document.querySelectorAll("nav.tabs button").forEach(b=>b.onclick=()=>{
 const gbp=p=>"£"+(p/100).toFixed(2);
 async function quote(){const m=+$("qm").value;$("qmiles").textContent=m;
  const r=await fetch("/quotes",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({vehicle_class:$("qv").value,distance_miles:m})});
+ body:JSON.stringify({vehicle_class:$("qv").value,distance_miles:m,tariff:$("qt").value})});
  if(!r.ok){$("qout").textContent="Quote unavailable — try the request form.";return}
  const q=(await r.json()).quote;
  $("qout").innerHTML='<b class="big">'+gbp(q.total_pence)+'</b> fixed price<table>'+
  '<tr><td>Base (first 5 miles)</td><td>'+gbp(q.base_fee_pence)+'</td></tr>'+
  '<tr><td>Mileage ('+q.charged_miles+' charged miles)</td><td>'+gbp(q.mileage_pence)+'</td></tr>'+
- (q.uplift_pence?'<tr><td>Out-of-hours +25%</td><td>'+gbp(q.uplift_pence)+'</td></tr>':'')+
+ (q.uplift_pence?'<tr><td>Out-of-hours uplift</td><td>'+gbp(q.uplift_pence)+'</td></tr>':'')+
  (q.extras_pence?'<tr><td>Minimum-fare adjustment</td><td>'+gbp(q.extras_pence)+'</td></tr>':'')+
  '<tr><td>Cancellation once en route</td><td>'+gbp(q.cancellation_fee_pence)+'</td></tr></table>';}
-$("qm").oninput=quote;$("qv").onchange=quote;quote();
+$("qm").oninput=quote;$("qv").onchange=quote;$("qt").onchange=quote;quote();
 $("pcbtn").onclick=()=>{const pc=$("pc").value.trim().toUpperCase();const area=(pc.match(/^[A-Z]+/)||[""])[0];
  const core=["SL","RG"],near=["HP","UB","TW","GU","KT","OX","WD","HA"];
  $("pcout").style.display="block";
@@ -1801,7 +1838,7 @@ mot.onchange=motOut;motOut();
 function fuel(){const l=(+$("fm").value/+$("fmpg").value)*4.54609;
  $("fout").innerHTML="Fuel needed <b>"+l.toFixed(1)+" litres</b> ≈ <b>£"+(l*+$("fp").value).toFixed(2)+"</b>";}
 ["fm","fmpg","fp"].forEach(id=>$(id).oninput=fuel);fuel();
-function earn(){$("oj").textContent=$("ojr").value;const w=+$("ojr").value*+$("op").value*0.8;
+function earn(){$("oj").textContent=$("ojr").value;const w=+$("ojr").value*+$("op").value*0.75;
  $("oout").innerHTML="You keep <b class='big'>£"+w.toFixed(0)+"/week</b><br>≈ £"+(w*52).toLocaleString()+"/year at that rate, before your costs.";}
 $("ojr").oninput=earn;$("op").oninput=earn;earn();
 </script></body></html>
@@ -1877,7 +1914,10 @@ def create_app(store: Any = None) -> FastAPI:
         distance, source = resolve_distance(body)
         ooh = resolve_ooh(body, rule)
         extras = [e.model_dump() for e in body.extras]
-        breakdown = compute_quote(rule, vehicle, distance, ooh, extras)
+        tariff = getattr(body, "request_type", None) or getattr(body, "tariff", "emergency") or "emergency"
+        if tariff not in TARIFFS:
+            raise HTTPException(status_code=422, detail="tariff/request_type must be emergency or planned")
+        breakdown = compute_quote(rule, vehicle, distance, ooh, extras, tariff=tariff)
         return rule, breakdown, source
 
     def store_job_and_quote(body: Any, customer: dict[str, Any], rule: dict[str, Any],
@@ -1991,6 +2031,12 @@ def create_app(store: Any = None) -> FastAPI:
             "base_fee_gbp": gbp(int(rule["base_fee_pence"])),
             "min_fare_gbp": gbp(int(rule["min_fare_pence"])),
             "cancellation_fee_gbp": gbp(int(rule["cancellation_fee_pence"])),
+            "tariffs": {k: {**v, "base_fee_gbp": gbp(v["base_fee_pence"]),
+                            "min_fare_gbp": gbp(v["min_fare_pence"]),
+                            "attendance_fee_gbp": gbp(v["attendance_fee_pence"]),
+                            "cancellation_fee_gbp": gbp(v["cancellation_fee_pence"]),
+                            "included_miles": float(INCLUDED_MILES),
+                            "driver_payout_pct": 75} for k, v in TARIFFS.items()},
         }
 
     # -- quotes --------------------------------------------------------------
@@ -2141,7 +2187,7 @@ def create_app(store: Any = None) -> FastAPI:
                 elif new_status == "cancelled":
                     updates["cancelled_at"] = now
                     if current in FEE_FROM_STATUSES:
-                        cancellation_fee = int(store.get_active_pricing_rule()["cancellation_fee_pence"])
+                        cancellation_fee = int(TARIFFS["emergency"]["cancellation_fee_pence"])
                 elif new_status == "attended_misdescribed":
                     # Operator attended but the job cannot proceed because the
                     # vehicle differs materially from its description (or the
@@ -2150,7 +2196,7 @@ def create_app(store: Any = None) -> FastAPI:
                     # at the normal payout rate, so the operator is paid for
                     # attending. Evidence photos are recorded via job events.
                     updates["cancelled_at"] = now
-                    attendance_fee = int(store.get_active_pricing_rule()["min_fare_pence"])
+                    attendance_fee = int(TARIFFS["emergency"]["attendance_fee_pence"])
         if fields.get("driver_id") is not None:
             driver = store.get_driver(fields["driver_id"])
             if driver is None:
@@ -2174,7 +2220,7 @@ def create_app(store: Any = None) -> FastAPI:
                 rule = store.get_active_pricing_rule()
                 meta["attendance_fee_pence"] = attendance_fee
                 meta["attendance_operator_pence"] = int(
-                    (Decimal(attendance_fee) * Decimal(str(rule["driver_payout_pct"])) / Decimal(100))
+                    (Decimal(attendance_fee) * Decimal(75) / Decimal(100))
                     .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
             store.add_event({
                 "id": _new_id(), "job_id": job_id, "actor_id": fields.get("cancelled_by"),
@@ -2190,7 +2236,7 @@ def create_app(store: Any = None) -> FastAPI:
         view["attendance_fee_gbp"] = gbp(attendance_fee)
         if attendance_fee:
             rule = store.get_active_pricing_rule()
-            op = int((Decimal(attendance_fee) * Decimal(str(rule["driver_payout_pct"])) / Decimal(100))
+            op = int((Decimal(attendance_fee) * Decimal(75) / Decimal(100))
                      .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
             view["attendance_operator_pence"] = op
             view["attendance_operator_gbp"] = gbp(op)
@@ -2208,7 +2254,7 @@ def create_app(store: Any = None) -> FastAPI:
         if body.status not in PAYMENT_STATUSES:
             raise HTTPException(status_code=422, detail=f"status must be one of {PAYMENT_STATUSES}")
         rule = store.get_active_pricing_rule()
-        payout_pct = Decimal(str(rule["driver_payout_pct"]))
+        payout_pct = Decimal(75)
         quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
         if quote and int(quote["total_pence"]) > 0:
             payout_pct = Decimal(int(quote["driver_payout_pence"])) * 100 / Decimal(int(quote["total_pence"]))

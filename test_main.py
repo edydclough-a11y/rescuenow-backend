@@ -37,52 +37,52 @@ def quote(distance, vehicle_class="car", ooh=False, extras=None):
 def test_first_five_miles_included_then_minimum_fare():
     q = quote(5)
     assert q["mileage_pence"] == 0
-    assert q["base_fee_pence"] == 6500
-    assert q["total_pence"] == 7500  # £75 minimum fare
+    assert q["base_fee_pence"] == 7500
+    assert q["total_pence"] == 9000  # £90 emergency minimum fare
     assert q["extras"][-1]["label"] == "minimum_fare_adjustment"
 
 
 def test_ten_mile_car_tow():
     q = quote(10)
-    assert q["mileage_pence"] == 5 * 220
-    assert q["total_pence"] == 7600
-    assert q["driver_payout_pence"] == 6080
-    assert q["platform_fee_pence"] == 1520
+    assert q["mileage_pence"] == 5 * 240
+    assert q["total_pence"] == 9000  # minimum fare applies
+    assert q["driver_payout_pence"] == 6750
+    assert q["platform_fee_pence"] == 2250
 
 
 def test_slough_to_reading_example():
     q = quote(17.5)
-    assert q["total_pence"] == 9250
-    assert q["driver_payout_pence"] == 7400
-    assert q["platform_fee_pence"] == 1850
+    assert q["total_pence"] == 10500
+    assert q["driver_payout_pence"] == 7875
+    assert q["platform_fee_pence"] == 2625
 
 
 def test_long_distance_tier_beyond_30_miles():
     q = quote(50)
-    # 25 charged miles at £2.20 + 20 at £1.60
+    # 25 charged miles at £2.40 + 20 at £1.70
     assert q["tier1_miles"] == 25
     assert q["tier2_miles"] == 20
-    assert q["mileage_pence"] == 25 * 220 + 20 * 160
-    assert q["total_pence"] == 15200
+    assert q["mileage_pence"] == 25 * 240 + 20 * 170
+    assert q["total_pence"] == 16900
 
 
 def test_out_of_hours_uplift():
     q = quote(10, ooh=True)
-    assert q["uplift_pence"] == 1900  # 25% of £76
-    assert q["total_pence"] == 9500
+    assert q["uplift_pence"] == 2175  # 25% of £87
+    assert q["total_pence"] == 10875
 
 
 def test_motorway_night_example_from_plan():
     q = quote(20, ooh=True, extras=[{"label": "motorway_attendance", "amount_pence": 3500}])
-    assert q["total_pence"] == 16625
-    assert q["driver_payout_pence"] == 13300
+    assert q["total_pence"] == 18250
+    assert q["driver_payout_pence"] == 13688
 
 
 def test_vehicle_class_rates():
-    assert quote(10, "motorcycle")["mileage_pence"] == 5 * 180
-    assert quote(10, "suv_4x4")["mileage_pence"] == 5 * 260
-    assert quote(10, "van")["mileage_pence"] == 5 * 290
-    assert quote(10, "motorhome_large")["mileage_pence"] == 5 * 340
+    assert quote(10, "motorcycle")["mileage_pence"] == 5 * 190
+    assert quote(10, "suv_4x4")["mileage_pence"] == 5 * 280
+    assert quote(10, "van")["mileage_pence"] == 5 * 310
+    assert quote(10, "motorhome_large")["mileage_pence"] == 5 * 360
 
 
 def test_split_always_sums_to_total():
@@ -121,7 +121,8 @@ def test_auth_rejection_without_key(client):
 def test_pricing_is_public(client):
     r = client.get("/pricing")
     assert r.status_code == 200
-    assert r.json()["base_fee_gbp"] == "£65.00"
+    assert r.json()["tariffs"]["emergency"]["min_fare_gbp"] == "£90.00"
+    assert r.json()["tariffs"]["planned"]["min_fare_gbp"] == "£65.00"
 
 
 def test_public_compute_only_quote(client):
@@ -133,7 +134,7 @@ def test_public_compute_only_quote(client):
     assert r.status_code == 200
     body = r.json()
     assert body["stored"] is False
-    assert body["quote"]["total_pence"] == 9250
+    assert body["quote"]["total_pence"] == 10500
 
 
 def test_public_quote_with_customer_is_not_stored(client):
@@ -167,8 +168,8 @@ def test_compute_only_quote(client):
     assert r.status_code == 200
     body = r.json()
     assert body["stored"] is False
-    assert body["quote"]["total_pence"] == 9250
-    assert body["quote"]["total_gbp"] == "£92.50"
+    assert body["quote"]["total_pence"] == 10500
+    assert body["quote"]["total_gbp"] == "£105.00"
 
 
 def test_quote_from_coordinates(client):
@@ -204,7 +205,7 @@ def test_stored_quote_creates_quoted_job(client):
     r = client.get(f"/jobs/{body['job_id']}", headers=HEADERS)
     job = r.json()
     assert job["status"] == "quoted"
-    assert job["quote"]["total_pence"] == 9250
+    assert job["quote"]["total_pence"] == 10500
     assert job["quote"]["status"] == "draft"
 
 
@@ -273,7 +274,7 @@ def test_cancellation_fee_only_once_en_route(client):
 
 def test_attended_misdescribed_charges_minimum_fare(client):
     # Operator attends; vehicle materially differs from its description.
-    # The £75 minimum fare is charged as the attendance fee, split 80/20.
+    # The £90 emergency minimum is charged as attendance fee, split 75/25.
     body = make_job(client)
     job_id = body["job_id"]
     client.post("/jobs", headers=HEADERS, json={"job_id": job_id})
@@ -289,9 +290,9 @@ def test_attended_misdescribed_charges_minimum_fare(client):
     assert r.status_code == 200, r.text
     data = r.json()
     assert data["status"] == "attended_misdescribed"
-    assert data["attendance_fee_pence"] == 7500
-    assert data["attendance_operator_pence"] == 6000
-    assert data["attendance_platform_pence"] == 1500
+    assert data["attendance_fee_pence"] == 9000
+    assert data["attendance_operator_pence"] == 6750
+    assert data["attendance_platform_pence"] == 2250
     # Terminal: no further transitions.
     r = client.patch(f"/jobs/{job_id}", headers=HEADERS, json={"status": "loaded"})
     assert r.status_code == 409
@@ -315,7 +316,7 @@ def test_fresh_job_creation(client):
     assert r.status_code == 201, r.text
     job = r.json()
     assert job["status"] == "requested"
-    assert job["quote"]["total_pence"] == 6500 + 5 * 290
+    assert job["quote"]["total_pence"] == 7500 + 5 * 310
     assert job["customer_notes"] == "Van non-start, flat battery suspected"
 
 
@@ -369,8 +370,8 @@ def test_payment_record_split(client):
     })
     assert r.status_code == 201, r.text
     payment = r.json()
-    assert payment["driver_payout_pence"] == 7400
-    assert payment["platform_fee_pence"] == 1850
+    assert payment["driver_payout_pence"] == 6938
+    assert payment["platform_fee_pence"] == 2312
     assert payment["amount_gbp"] == "£92.50"
     job = client.get(f"/jobs/{job_id}", headers=HEADERS).json()
     assert len(job["payments"]) == 1
@@ -388,17 +389,17 @@ def test_stats(client):
     assert stats["jobs_total"] == 2
     assert stats["jobs_by_status"]["quoted"] == 2
     assert stats["gross_revenue_pence"] == 9250
-    assert stats["platform_fees_pence"] == 1850
-    assert stats["driver_payouts_pence"] == 7400
+    assert stats["platform_fees_pence"] == 2312
+    assert stats["driver_payouts_pence"] == 6938
 
 
 def test_pricing_endpoint(client):
     r = client.get("/pricing", headers=HEADERS)
     assert r.status_code == 200
     body = r.json()
-    assert body["rule"]["base_fee_pence"] == 6500
+    assert body["tariffs"]["emergency"]["base_fee_pence"] == 7500
     assert body["long_rate_pence"]["car"] == 160
-    assert body["min_fare_gbp"] == "£75.00"
+    assert body["tariffs"]["planned"]["base_fee_pence"] == 5500
 
 
 SIGNUP = {
@@ -465,7 +466,7 @@ def test_rescue_request_creates_requested_job(client):
     body = r.json()
     assert body["reference"].startswith("RNJ-")
     assert body["status"] == "requested"
-    assert body["quote"]["total_pence"] == 9250
+    assert body["quote"]["total_pence"] == 10500
     job = client.get(f"/jobs/{body['job_id']}", headers=HEADERS).json()
     assert job["status"] == "requested"
     assert "Rolls freely: yes" in job["access_notes"]
@@ -512,7 +513,7 @@ def test_operator_signup_page_serves_html(client):
     r = client.get("/operator-signup")
     assert r.status_code == 200
     assert "Register as an operator" in r.text
-    assert "£60 to you" in r.text
+    assert "£67.50 to you" in r.text
 
 
 # --- operator document upload -------------------------------------------------
@@ -635,3 +636,22 @@ def test_photo_describe_model_fallback_on_404(client, monkeypatch):
     assert r.status_code == 200, r.text
     assert r.json()["suggested_description"] == "Red van in a car park."
     assert "gemini-2.5-flash" in calls[0] and "gemini-2.0-flash" in calls[1]
+
+
+def test_planned_tariff_cheaper_than_emergency(client):
+    e = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False, "tariff": "emergency"}).json()["quote"]
+    pl = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                      "out_of_hours": False, "tariff": "planned"}).json()["quote"]
+    assert e["total_pence"] == 9180 and e["driver_payout_pence"] == 6885
+    assert pl["total_pence"] == 6865 and pl["driver_payout_pence"] == 5149
+    assert pl["total_pence"] < e["total_pence"]
+    assert client.post("/quotes", json={"tariff": "bogus", "distance_miles": 5}).status_code == 422
+
+
+def test_operator_pages_bare_legal_minimum(client):
+    html = client.get("/operator-signup").text
+    assert "bare legal minimum" in html and "No PAS 43" in html
+    assert "planned moves" in html and "operator licence" in html
+    docs = client.get("/operator-documents").text
+    assert "legal minimum" in docs
