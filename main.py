@@ -1193,6 +1193,7 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
     payload = {"contents": [{"parts": parts}],
                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
     last_exc: Optional[Exception] = None
+    attempts: list[dict[str, Any]] = []
     for model in models:
         try:
             r = httpx.post(
@@ -1200,6 +1201,7 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
                 headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                 json=payload, timeout=45)
             logger.info("photo-describe model=%s status=%s", model, r.status_code)
+            attempts.append({"model": model, "status": r.status_code})
             if r.status_code == 404:
                 last_exc = httpx.HTTPStatusError(
                     f"model {model} not found", request=r.request, response=r)
@@ -1215,7 +1217,7 @@ def call_gemini_photo_describe(photos: list[PhotoIn], context: Optional[str]) ->
             break
     logger.error("photo-describe all models failed: %r", last_exc)
     raise HTTPException(status_code=502, detail={
-        "error": "photo_ai_failed",
+        "error": "photo_ai_failed", "attempts": attempts,
         "message": "We could not describe that photo automatically — your photo is still required; please type the description yourself."})
 
 
