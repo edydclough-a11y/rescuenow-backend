@@ -99,6 +99,8 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+import payments_stripe as stripe_pay
+
 logger = logging.getLogger("rescuenow")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -157,20 +159,42 @@ LONG_RATE_PENCE = {
 ROAD_FACTOR = Decimal("1.25")  # straight-line -> road estimate when only coords given
 
 DEFAULT_PRICING_RULE: dict[str, Any] = {
+    # Aligned to the active emergency tariff (Mario, 15 Dec 2026):
+    # £75 base / £90 minimum, 75/25 operator/platform split. The previous
+    # legacy values (£65 base / £75 minimum) must never resurface in the
+    # /pricing response alongside the tariffs.
     "name": "Launch default",
-    "base_fee_pence": 6500,
+    "base_fee_pence": 7500,
     "per_mile_pence": {
-        "motorcycle": 180, "car": 220, "suv_4x4": 260, "van": 290, "motorhome_large": 340,
+        "motorcycle": 190, "car": 240, "suv_4x4": 280, "van": 310, "motorhome_large": 360,
     },
     "ooh_uplift_pct": 25,
     "ooh_start": "20:00",
     "ooh_end": "06:00",
     "driver_payout_pct": 75,
-    "min_fare_pence": 7500,
+    "min_fare_pence": 9000,
     "cancellation_fee_pence": 2500,
     "waiting_fee_per_10min_pence": 1000,
     "is_active": True,
 }
+
+
+def _normalise_pricing_rule(rule: dict[str, Any]) -> dict[str, Any]:
+    """Force a stored pricing rule onto Mario's current model (17 Dec 2026).
+
+    The live DB still holds the 7 Dec legacy row (80% payout, £65 base,
+    £75 minimum). Until that row is rewritten, normalise on read so every
+    surface (notably GET /pricing) is consistent with the active 75/25
+    tariffs: payout is always 75%, and a rule still carrying the legacy
+    £65/£75 base/minimum is presented with the emergency tariff values.
+    """
+    rule = dict(rule)
+    rule["driver_payout_pct"] = 75
+    if int(rule.get("base_fee_pence") or 0) == 6500 and int(rule.get("min_fare_pence") or 0) == 7500:
+        rule["base_fee_pence"] = DEFAULT_PRICING_RULE["base_fee_pence"]
+        rule["min_fare_pence"] = DEFAULT_PRICING_RULE["min_fare_pence"]
+        rule["per_mile_pence"] = dict(DEFAULT_PRICING_RULE["per_mile_pence"])
+    return rule
 
 # Two tariffs (Mario, 15 Dec 2026, market-checked): emergency slightly
 # higher minimum, planned movements cheaper when booked ahead. Both 75/25
@@ -376,7 +400,7 @@ class SQLiteStore:
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, base_fee_pence INTEGER NOT NULL,
                     per_mile_pence TEXT NOT NULL, ooh_uplift_pct REAL NOT NULL DEFAULT 25,
                     ooh_start TEXT NOT NULL DEFAULT '20:00', ooh_end TEXT NOT NULL DEFAULT '06:00',
-                    driver_payout_pct REAL NOT NULL DEFAULT 80,
+                    driver_payout_pct REAL NOT NULL DEFAULT 75,
                     min_fare_pence INTEGER NOT NULL DEFAULT 7500,
                     cancellation_fee_pence INTEGER NOT NULL DEFAULT 2500,
                     waiting_fee_per_10min_pence INTEGER NOT NULL DEFAULT 1000,
@@ -501,7 +525,7 @@ class SQLiteStore:
             return dict(DEFAULT_PRICING_RULE)
         row["per_mile_pence"] = json.loads(row["per_mile_pence"])
         row["is_active"] = bool(row["is_active"])
-        return row
+        return _normalise_pricing_rule(row)
 
     # -- users -------------------------------------------------------------
     def find_or_create_customer(self, name: str, phone: str, email: Optional[str]) -> dict[str, Any]:
@@ -696,6 +720,14 @@ class SQLiteStore:
     def all_payments(self) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM payments")
 
+    def get_payment_by_intent(self, intent_id: str) -> Optional[dict[str, Any]]:
+        return self._one(
+            "SELECT * FROM payments WHERE provider_payment_intent_id = ?", (intent_id,))
+
+    def update_payment(self, payment_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        self._update("payments", "id", payment_id, fields)
+        return self._one("SELECT * FROM payments WHERE id = ?", (payment_id,))
+
     def all_jobs(self) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM jobs")
 
@@ -784,7 +816,7 @@ class SupabaseStore:
             .eq("is_active", True).order("effective_from", desc=True).limit(1).execute()
         )
         if res.data:
-            return res.data[0]
+            return _normalise_pricing_rule(res.data[0])
         return dict(DEFAULT_PRICING_RULE)
 
     # -- users -------------------------------------------------------------
@@ -962,6 +994,12 @@ class SupabaseStore:
 
     def all_payments(self) -> list[dict[str, Any]]:
         return self._rows("payments")
+
+    def get_payment_by_intent(self, intent_id: str) -> Optional[dict[str, Any]]:
+        return self._row("payments", provider_payment_intent_id=intent_id)
+
+    def update_payment(self, payment_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return self._update("payments", "id", payment_id, fields)
 
     def all_jobs(self) -> list[dict[str, Any]]:
         return self._rows("jobs")
@@ -1181,6 +1219,18 @@ class PaymentIn(BaseModel):
     tip_pence: int = Field(default=0, ge=0, le=1_000_000)
     provider_payment_intent_id: Optional[str] = Field(default=None, max_length=200)
     refunded_pence: int = Field(default=0, ge=0, le=10_000_000)
+
+
+class CheckoutIn(BaseModel):
+    # Optional override; default is the job's exact quoted total.
+    amount_pence: Optional[int] = Field(default=None, gt=0, le=10_000_000)
+    tariff: Optional[str] = Field(default=None, max_length=20)
+
+
+class CaptureIn(BaseModel):
+    # completed | cancelled_en_route | attended_misdescribed | cancelled_free
+    outcome: str = Field(max_length=40)
+    tariff: Optional[str] = Field(default=None, max_length=20)
 
 
 
@@ -3158,6 +3208,174 @@ def create_app(store: Any = None) -> FastAPI:
             "created_at": _now_iso(),
         })
         return payment_view(stored)
+
+    # -- automated Stripe payments (test-mode safe; see payments_stripe.py) --
+    def _job_tariff(job_id: str, override: Optional[str]) -> str:
+        if override in TARIFFS:
+            return override  # type: ignore[return-value]
+        for ev in store.list_events(job_id):
+            meta = _event_meta(ev)
+            if meta.get("request_type") in TARIFFS:
+                return meta["request_type"]
+        return "emergency"
+
+    def _stripe_client() -> stripe_pay.StripeClient:
+        try:
+            return stripe_pay.StripeClient.from_env(
+                transport=getattr(app.state, "stripe_transport", None))
+        except stripe_pay.PaymentsDisabled as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.get("/payments/config", tags=["payments"])
+    def payments_config() -> dict[str, Any]:
+        mode = stripe_pay.payments_mode()
+        return {"provider": "stripe", "mode": mode, "enabled": mode != "disabled",
+                "operator_pct": 75, "platform_pct": 25}
+
+    @app.post("/jobs/{job_id}/checkout", tags=["payments"],
+              dependencies=[Depends(require_api_key)])
+    def create_checkout(job_id: str, body: CheckoutIn) -> dict[str, Any]:
+        """Create a hosted Stripe Checkout link that pre-authorises the
+        exact quoted amount (manual capture). Dispatch sends the link to
+        the customer; nothing is charged until outcome capture."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+        amount = body.amount_pence or (int(quote["total_pence"]) if quote else None)
+        if not amount:
+            raise HTTPException(status_code=422, detail="job has no quote to charge")
+        tariff = _job_tariff(job_id, body.tariff)
+        reference = "RNJ-" + job_id.replace("-", "")[:6].upper()
+        customer = store.get_user(job["customer_id"]) or {}
+        base_url = os.environ.get(
+            "PUBLIC_BASE_URL", "https://rescuenow-backend.onrender.com").rstrip("/")
+        client = _stripe_client()
+        try:
+            session = client.create_rescue_checkout(
+                job_id=job_id, reference=reference, amount_pence=amount,
+                tariff=tariff, customer_email=customer.get("email"),
+                base_url=base_url)
+        except stripe_pay.StripeError as exc:
+            raise HTTPException(status_code=502, detail=f"Stripe: {exc.message}")
+        operator, platform = stripe_pay.split_pence(amount)
+        payment = store.create_payment({
+            "id": _new_id(), "job_id": job_id, "customer_id": job["customer_id"],
+            "provider": "stripe",
+            # Checkout session id until the webhook supplies the intent id.
+            "provider_payment_intent_id": session.get("payment_intent") or session["id"],
+            "amount_pence": amount, "tip_pence": 0,
+            "platform_fee_pence": platform, "driver_payout_pence": operator,
+            "refunded_pence": 0, "status": "requires_payment",
+            "created_at": _now_iso(), "updated_at": _now_iso(),
+        })
+        store.add_event({
+            "id": _new_id(), "job_id": job_id, "actor_id": None,
+            "event_type": "payment_checkout_created", "from_status": None,
+            "to_status": None, "lat": None, "lng": None,
+            "metadata": {"payment_id": payment["id"], "amount_pence": amount,
+                         "tariff": tariff, "mode": stripe_pay.payments_mode()},
+            "created_at": _now_iso(),
+        })
+        return {"checkout_url": session["url"], "reference": reference,
+                "amount_pence": amount, "amount_gbp": gbp(amount),
+                "operator_payout_pence": operator, "platform_fee_pence": platform,
+                "mode": stripe_pay.payments_mode(), "payment": payment_view(payment)}
+
+    @app.post("/jobs/{job_id}/payment/capture", tags=["payments"],
+              dependencies=[Depends(require_api_key)])
+    def capture_payment(job_id: str, body: CaptureIn) -> dict[str, Any]:
+        """Capture the right slice of the hold for the job outcome:
+        full price, cancellation fee, attendance fee, or release (£0)."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        if body.outcome not in stripe_pay.CAPTURE_OUTCOMES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"outcome must be one of {stripe_pay.CAPTURE_OUTCOMES}")
+        payments = [p for p in store.list_payments(job_id)
+                    if p.get("provider") == "stripe"
+                    and p.get("status") in ("pre_authorised", "requires_payment")]
+        if not payments:
+            raise HTTPException(status_code=409,
+                                detail="no pre-authorised Stripe payment for this job")
+        payment = payments[-1]
+        intent_id = payment["provider_payment_intent_id"]
+        if not str(intent_id).startswith("pi_"):
+            raise HTTPException(
+                status_code=409,
+                detail="customer has not completed checkout yet (no PaymentIntent)")
+        tariff = _job_tariff(job_id, body.tariff)
+        fees = TARIFFS[tariff]
+        amount = stripe_pay.capture_amount_pence(
+            body.outcome, int(payment["amount_pence"]),
+            int(fees["cancellation_fee_pence"]), int(fees["attendance_fee_pence"]))
+        client = _stripe_client()
+        try:
+            if amount == 0:
+                client.cancel_payment_intent(intent_id)
+                new_status = "cancelled"
+            else:
+                client.capture_payment_intent(intent_id, amount)
+                new_status = "captured"
+        except stripe_pay.StripeError as exc:
+            raise HTTPException(status_code=502, detail=f"Stripe: {exc.message}")
+        operator, platform = stripe_pay.split_pence(amount)
+        updated = store.update_payment(payment["id"], {
+            "status": new_status, "amount_pence": amount,
+            "driver_payout_pence": operator, "platform_fee_pence": platform,
+            "updated_at": _now_iso(),
+        }) or payment
+        store.add_event({
+            "id": _new_id(), "job_id": job_id, "actor_id": None,
+            "event_type": "payment_captured" if amount else "payment_released",
+            "from_status": None, "to_status": None, "lat": None, "lng": None,
+            "metadata": {"payment_id": payment["id"], "outcome": body.outcome,
+                         "tariff": tariff, "captured_pence": amount,
+                         "operator_payout_pence": operator},
+            "created_at": _now_iso(),
+        })
+        return {"outcome": body.outcome, "tariff": tariff,
+                "captured_pence": amount, "captured_gbp": gbp(amount),
+                "operator_payout_pence": operator, "platform_fee_pence": platform,
+                "payment": payment_view(updated)}
+
+    @app.post("/webhooks/stripe", tags=["payments"], include_in_schema=False)
+    async def stripe_webhook(request: Request) -> dict[str, Any]:
+        """Verified Stripe events drive payment state. Unsigned or stale
+        events are rejected; unknown events are acknowledged and ignored."""
+        payload = await request.body()
+        secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+        if not stripe_pay.verify_webhook_signature(
+                payload, request.headers.get("stripe-signature", ""), secret):
+            raise HTTPException(status_code=400, detail="invalid webhook signature")
+        event = json.loads(payload or b"{}")
+        obj = (event.get("data") or {}).get("object") or {}
+        intent_id = obj.get("payment_intent") or obj.get("id")
+        status_by_event = {
+            "checkout.session.completed": "pre_authorised",
+            "payment_intent.amount_capturable_updated": "pre_authorised",
+            "payment_intent.succeeded": "captured",
+            "payment_intent.canceled": "cancelled",
+            "payment_intent.payment_failed": "failed",
+        }
+        new_status = status_by_event.get(event.get("type", ""))
+        if new_status and intent_id:
+            payment = store.get_payment_by_intent(intent_id)
+            if payment is None and obj.get("metadata", {}).get("job_id"):
+                # Checkout stored the session id; match by job instead.
+                for p in store.list_payments(obj["metadata"]["job_id"]):
+                    if p.get("provider") == "stripe" and p.get("status") == "requires_payment":
+                        payment = p
+                        break
+            if payment is not None:
+                fields: dict[str, Any] = {"status": new_status,
+                                          "updated_at": _now_iso()}
+                if str(intent_id).startswith("pi_"):
+                    fields["provider_payment_intent_id"] = intent_id
+                store.update_payment(payment["id"], fields)
+        return {"received": True}
 
     # -- drivers -----------------------------------------------------------------
     @app.post("/drivers", tags=["drivers"], status_code=201, dependencies=[Depends(require_api_key)])
