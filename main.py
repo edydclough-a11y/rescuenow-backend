@@ -2708,10 +2708,70 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 
 
 
+PRIVACY_HTML = """<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy — Rescue Now</title>
+__RN_ICON_LINKS__
+<style>
+:root{--ink:#14202e;--mut:#5a6b7c;--line:#dbe3ec;--amber:#f5a623;--navy:#0f2a44}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:#f6f8fb}
+.wrap{max-width:760px;margin:0 auto;padding:0 16px}
+header{background:var(--navy);color:#fff;padding:26px 0 20px}
+.brand{font-weight:800;letter-spacing:.14em;font-size:13px;color:var(--amber)}
+h1{font-size:28px;margin:8px 0 6px;line-height:1.15}.sub{color:#c7d5e4;line-height:1.5;margin:0}
+main{padding:18px 0 44px}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+h2{font-size:17px;margin:22px 0 6px}h2:first-child{margin-top:0}
+p,li{line-height:1.6;font-size:15px}ul{padding-left:20px;margin:6px 0}
+a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
+</style></head><body>
+<header><div class="wrap"><div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE NOW</span></div>
+<h1>Privacy Policy — Rescue Now</h1>
+<p class="sub">Last updated: 17 December 2026</p>
+</div></header>
+<main><div class="wrap"><div class="card">
+
+<p>Rescue Now is operated by Mario-Eduard Piciu, trading as a sole trader in the United Kingdom (&ldquo;we&rdquo;, &ldquo;us&rdquo;). Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a>. Rescue Now is a booking platform that introduces customers to independent recovery operators; the recovery contract is between the customer and the operator (see our <a href="/terms">Terms</a>).</p>
+
+<h2>What we collect</h2>
+<ul>
+<li><b>Customers:</b> name, phone, email, vehicle details and registration, pickup and destination locations, photos of the vehicle (used, with AI assistance, to describe its condition), your typed-name e-signature on the customer–operator contract, and payment authorisation handled by Stripe (we never see or store your full card number).</li>
+<li><b>Operators:</b> name, contact details, base location, vehicle details, driving-licence and insurance documents you upload for verification, bank details for payouts, live location while you are online/accepting jobs (shown to customers only as an approximate, snapped position), and your e-signature.</li>
+<li><b>Technical data</b> needed to run the service (device/browser type, error logs, IP address for security and rate-limiting).</li>
+</ul>
+
+<h2>Why we use it</h2>
+<ul>
+<li>To match a recovery request with an available verified operator, share the job details each side needs, provide navigation, take and split payment (75% operator / 25% platform), pay operators, and handle cancellations, attendance charges and disputes.</li>
+<li>To verify operators are legally entitled to do the work (licence category and hire-and-reward insurance) before they can be dispatched.</li>
+<li>To keep the platform secure and prevent fraud.</li>
+</ul>
+
+<h2>Legal bases (UK GDPR)</h2>
+<p>Performance of a contract, legal obligation, legitimate interests (verification, security, fraud prevention), and consent for location while online, which you can withdraw by going offline.</p>
+
+<h2>Sharing</h2>
+<p>Job details are shared between the matched customer and operator. Data is shared with processors that host and run the platform (currently Render, Supabase, Stripe for payments and Google Gemini for photo description) under contract, or where the law requires it. We do not sell personal data.</p>
+
+<h2>Retention</h2>
+<p>Job and payment records are kept for accounting, tax and legal claims (normally six years); verification documents are kept while an operator is registered and deleted on request after they leave, subject to legal retention.</p>
+
+<h2>Your rights</h2>
+<p>Access, correction, deletion, restriction, portability and objection. Email <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a>. You may also complain to the ICO (<a href="https://ico.org.uk" target="_blank" rel="noreferrer">ico.org.uk</a>).</p>
+
+<h2>Children</h2>
+<p>The service is not directed at children.</p>
+
+<p class="small">Rescue Now · UK-wide · <a href="/terms">Platform terms</a> · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a><br>Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
+</div></div></main></body></html>
+"""
+
+
+
 # Inject logo + icon links into every static page.
 for _page in ("RESCUE_REQUEST_PAGE_HTML", "OPERATOR_SIGNUP_HTML",
               "OPERATOR_DOCUMENTS_HTML", "HOME_HTML", "NAVIGATE_HTML",
-              "CONTRACT_ACCEPT_HTML", "TERMS_HTML"):
+              "CONTRACT_ACCEPT_HTML", "TERMS_HTML", "PRIVACY_HTML"):
     globals()[_page] = (globals()[_page]
                         .replace("__RN_LOGO__", LOGO_SVG)
                         .replace("__RN_ICON_LINKS__", ICON_LINKS))
@@ -2932,6 +2992,12 @@ def create_app(store: Any = None) -> FastAPI:
         from fastapi.responses import HTMLResponse
 
         return HTMLResponse(TERMS_HTML)
+
+    @app.get("/privacy", tags=["health"], include_in_schema=False)
+    def privacy_page() -> Any:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(PRIVACY_HTML)
 
     @app.get("/contract", tags=["health"], include_in_schema=False)
     def contract_page() -> Any:
