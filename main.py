@@ -85,11 +85,12 @@ import logging
 import html as _html
 import math
 import os
+import re
 import secrets
 import time as _time
 import sqlite3
 import uuid
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional
@@ -293,27 +294,230 @@ _MET_OFFICE_REGIONS: list[tuple[str, float, float, float, float]] = [
 ]
 
 
-def _fetch_met_office_warnings() -> list[dict[str, Any]]:
-    """Fetch current Met Office warnings from the configured feed.
+# The real free Met Office feed is RSS/XML, not JSON:
+#   https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/UK
+# Each item looks like:
+#   <title>Yellow warning of thunderstorm affecting
+#     London &amp; South East England</title>
+#   <description>Yellow warning of thunderstorm affecting London &amp;
+#     South East England: Bracknell Forest, ..., Slough, ... valid from
+#     1100 Sun 18 Jun to 2259 Sun 18 Jun</description>
+# i.e. level + hazard (sometimes combined, e.g. "rain, wind" or
+# "snow, ice") + region in the title, then the affected local
+# authorities and a "valid from HHMM Ddd DD Mmm to HHMM Ddd DD Mmm"
+# window in the description. The feed also carries warnings issued for
+# future days, so the validity window matters: an expired or
+# not-yet-valid warning must not trigger the uplift. Times are UK local
+# (Met Office warnings are displayed in UK local time) and carry no
+# year, so the year is inferred as the one placing the window closest
+# to now. Parsing is defensive throughout: anything unrecognised is
+# skipped, so a feed format change means no uplift — never a wrong
+# uplift and never a blocked quote.
+def _met_office_region_aliases() -> dict[str, str]:
+    """Feed wording -> canonical _MET_OFFICE_REGIONS name."""
+    aliases: dict[str, str] = {}
+    for name, *_bbox in _MET_OFFICE_REGIONS:
+        aliases[name.lower()] = name
+        aliases[name.replace("&", "and").lower()] = name
+    aliases.update({
+        # The feed's official name is plural; our bounding box is singular.
+        "highlands & eilean siar": "Highland & Eilean Siar",
+        "highlands and eilean siar": "Highland & Eilean Siar",
+        "sw scotland, lothian & borders": "SW Scotland, Lothian Borders",
+        "sw scotland, lothian and borders": "SW Scotland, Lothian Borders",
+        "central tayside & fife": "Central, Tayside & Fife",
+        "central tayside and fife": "Central, Tayside & Fife",
+        "yorkshire and the humber": "Yorkshire & Humber",
+        "south east england": "London & South East England",
+    })
+    return aliases
 
-    The feed URL comes from RESCUENOW_MET_OFFICE_WARNINGS_URL and should
-    return a JSON document listing warning objects. Any failure — no URL
-    configured, network error, unexpected shape — returns an empty list:
-    no warning data means no uplift, and a quote is never blocked by the
-    weather check.
-    """
-    url = os.environ.get("RESCUENOW_MET_OFFICE_WARNINGS_URL", "").strip()
-    if not url:
+
+_MET_OFFICE_REGION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b" + re.escape(alias) + r"\b", re.IGNORECASE), canonical)
+    for alias, canonical in sorted(
+        _met_office_region_aliases().items(), key=lambda kv: -len(kv[0]))
+]
+
+_RSS_WARNING_RE = re.compile(
+    r"\b(yellow|amber|red)\s+warning\s+of\s+(.+?)"
+    r"(?:\s+affecting\s+|\s*:|\s*$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_RSS_VALIDITY_RE = re.compile(
+    r"valid\s+from\s+(\d{1,2}):?(\d{2})\s+(?:[A-Za-z]{3,9}\s+)?"
+    r"(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?"
+    r"\s+(?:to|until)\s+(\d{1,2}):?(\d{2})\s+(?:[A-Za-z]{3,9}\s+)?"
+    r"(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?",
+    re.IGNORECASE,
+)
+_MONTH_NUMBERS = {
+    name: number for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun",
+         "jul", "aug", "sep", "oct", "nov", "dec"), start=1)
+}
+
+
+def _parse_rss_validity(
+    text: str, now: datetime
+) -> Optional[tuple[datetime, datetime]]:
+    """Parse "valid from 1100 Sun 18 Jun to 2259 Sun 18 Jun" (UK local
+    time, year usually absent). Returns (valid_from, valid_to) or None
+    when no parseable window is present."""
+    match = _RSS_VALIDITY_RE.search(text or "")
+    if not match:
+        return None
+    g = match.groups()
+    try:
+        start = (int(g[2]), _MONTH_NUMBERS[g[3][:3].lower()],
+                 int(g[0]), int(g[1]))  # day, month, hour, minute
+        end = (int(g[7]), _MONTH_NUMBERS[g[8][:3].lower()],
+               int(g[5]), int(g[6]))
+    except (KeyError, ValueError):
+        return None
+    if start[2] > 24 or end[2] > 24 or start[3] > 59 or end[3] > 59:
+        return None
+
+    def build(year: int, parts: tuple[int, int, int, int]) -> datetime:
+        day, month, hour, minute = parts
+        # timedelta arithmetic also absorbs a "2400" end time.
+        return (datetime(year, month, day, tzinfo=LONDON)
+                + timedelta(hours=hour, minutes=minute))
+
+    candidates: list[tuple[datetime, datetime]] = []
+    if g[4]:  # explicit start year (end year may still be absent)
+        start_years = [int(g[4])]
+    else:
+        start_years = [now.year - 1, now.year, now.year + 1]
+    for start_year in start_years:
+        if g[9]:
+            end_years = [int(g[9])]
+        elif (end[1], end[0]) < (start[1], start[0]):
+            end_years = [start_year + 1]  # window spans New Year
+        else:
+            end_years = [start_year]
+        for end_year in end_years:
+            try:
+                candidates.append((build(start_year, start),
+                                   build(end_year, end)))
+            except ValueError:
+                continue
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    def distance(window: tuple[datetime, datetime]) -> timedelta:
+        start_at, end_at = window
+        if start_at <= now <= end_at:
+            return timedelta(0)
+        return min(abs(now - start_at), abs(now - end_at))
+
+    # No year in the feed: the right year is the one placing the window
+    # closest to now (yesterday's expired warning beats next year's).
+    return min(candidates, key=distance)
+
+
+def _warning_currently_valid(
+    warning: dict[str, Any], now: Optional[datetime] = None
+) -> bool:
+    """True unless the warning carries a parseable validity window that
+    excludes now. Warnings without validity data (the legacy JSON
+    shapes) keep their existing behaviour."""
+    valid_from, valid_to = warning.get("valid_from"), warning.get("valid_to")
+    if not valid_from and not valid_to:
+        return True
+    now = now or datetime.now(LONDON)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=LONDON)
+    try:
+        start = datetime.fromisoformat(valid_from) if valid_from else None
+        end = datetime.fromisoformat(valid_to) if valid_to else None
+    except (TypeError, ValueError):
+        return True
+    if start is not None and start.tzinfo is None:
+        start = start.replace(tzinfo=LONDON)
+    if end is not None and end.tzinfo is None:
+        end = end.replace(tzinfo=LONDON)
+    if start is not None and now < start:
+        return False
+    # "valid to 2259" covers that whole minute.
+    if end is not None and now > end + timedelta(seconds=59):
+        return False
+    return True
+
+
+def _parse_met_office_rss(
+    payload: "bytes | str", now: Optional[datetime] = None
+) -> list[dict[str, Any]]:
+    """Parse a Met Office WarningsRSS feed into warning dicts of the
+    same shape the JSON path returns (level/hazard/regions, plus
+    valid_from/valid_to when the item states a window). Only warnings
+    valid at `now` (default: now, Europe/London) are returned;
+    malformed XML returns [] and unrecognised items are skipped."""
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    if b"<!ENTITY" in raw.upper():
+        logger.warning("met office warnings RSS rejected: entity declaration")
         return []
     try:
-        import urllib.request
+        import xml.etree.ElementTree as ET
 
-        req = urllib.request.Request(url, headers={"User-Agent": "RescueNow weather-check"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "ignore"))
+        root = ET.fromstring(raw)
     except Exception:
-        logger.warning("met office warnings fetch failed", exc_info=True)
+        logger.warning("met office warnings RSS parse failed", exc_info=True)
         return []
+    now = now or datetime.now(LONDON)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=LONDON)
+
+    def local_name(tag: Any) -> str:
+        return tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+    out: list[dict[str, Any]] = []
+    for item in root.iter():
+        if local_name(item.tag) not in ("item", "entry"):
+            continue
+        fields: dict[str, str] = {}
+        for child in item:
+            name = local_name(child.tag)
+            if name in ("title", "description", "summary") and child.text:
+                fields.setdefault(name, " ".join(child.text.split()))
+        title = fields.get("title", "")
+        description = fields.get("description") or fields.get("summary") or ""
+        match = _RSS_WARNING_RE.search(title) or _RSS_WARNING_RE.search(description)
+        if not match:
+            continue
+        hazard = " ".join(match.group(2).split()).lower().strip(" ,")
+        if not hazard:
+            continue
+        text = f"{title} {description}"
+        regions = sorted({
+            canonical for pattern, canonical in _MET_OFFICE_REGION_PATTERNS
+            if pattern.search(text)
+        })
+        if not regions:
+            # Unknown area: never guess — an empty region list would be
+            # read downstream as "applies everywhere".
+            continue
+        warning: dict[str, Any] = {
+            "level": match.group(1).lower(),
+            "hazard": hazard,
+            "regions": regions,
+        }
+        validity = _parse_rss_validity(text, now)
+        if validity:
+            warning["valid_from"] = validity[0].isoformat()
+            warning["valid_to"] = validity[1].isoformat()
+            if not _warning_currently_valid(warning, now):
+                continue  # expired or not yet valid: no uplift
+        out.append(warning)
+    return out
+
+
+def _parse_met_office_json(payload: Any) -> list[dict[str, Any]]:
+    """Legacy JSON warning shapes (list, or dict wrapping one under
+    warnings/features/data). Behaviour unchanged from the original
+    JSON-only fetch."""
     if isinstance(payload, dict):
         for key in ("warnings", "features", "data"):
             if isinstance(payload.get(key), list):
@@ -339,6 +543,44 @@ def _fetch_met_office_warnings() -> list[dict[str, Any]]:
             regions = []
         out.append({"level": level, "hazard": hazard, "regions": regions})
     return out
+
+
+def _fetch_met_office_warnings() -> list[dict[str, Any]]:
+    """Fetch current Met Office warnings from the configured feed.
+
+    The feed URL comes from RESCUENOW_MET_OFFICE_WARNINGS_URL. The real
+    free Met Office feed is RSS/XML (WarningsRSS/Region/UK); the legacy
+    JSON shapes are still accepted. Any failure — no URL configured,
+    network error, unexpected shape — returns an empty list: no warning
+    data means no uplift, and a quote is never blocked by the weather
+    check.
+    """
+    url = os.environ.get("RESCUENOW_MET_OFFICE_WARNINGS_URL", "").strip()
+    if not url:
+        return []
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"User-Agent": "RescueNow weather-check"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            raw = resp.read(1_000_001)
+    except Exception:
+        logger.warning("met office warnings fetch failed", exc_info=True)
+        return []
+    if len(raw) > 1_000_000:
+        logger.warning("met office warnings fetch rejected: payload too large")
+        return []
+    text = raw.decode("utf-8", "ignore").strip().lstrip("\ufeff")
+    if text.startswith("<"):
+        return _parse_met_office_rss(raw)
+    try:
+        payload = json.loads(text)
+    except Exception:
+        parsed = _parse_met_office_rss(raw)
+        if not parsed:
+            logger.warning("met office warnings fetch: unrecognised payload")
+        return parsed
+    return _parse_met_office_json(payload)
 
 
 def _warning_qualifies(warning: dict[str, Any]) -> bool:
@@ -369,6 +611,8 @@ def met_office_warning_for(
         for w in warnings:
             if not _warning_qualifies(w):
                 continue
+            if not _warning_currently_valid(w):
+                continue  # expired or not yet valid: no uplift
             regions = w["regions"]
             area = "your area"
             if regions:

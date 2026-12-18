@@ -1017,3 +1017,265 @@ def test_weather_uplift_stored_on_quote_record(client):
     assert job["quote"]["weather_reason"] == "Storm — dispatch override"
     assert job["quote"]["total_pence"] == 10557
     client.post("/admin/weather-override", headers=HEADERS, json={"mode": "auto"})
+
+
+# ---------------------------------------------------------------------------
+# Met Office WarningsRSS feed (the real free feed is RSS/XML, not JSON)
+# ---------------------------------------------------------------------------
+# Real item shape, e.g.:
+#   <title>Yellow warning of thunderstorm affecting
+#     London &amp; South East England</title>
+#   <description>Yellow warning of thunderstorm affecting London &amp;
+#     South East England: Bracknell Forest, ..., Slough, ... valid from
+#     1100 Sun 18 Jun to 2259 Sun 18 Jun</description>
+# The fetch is mocked throughout — no live network in tests.
+
+from datetime import datetime, timedelta
+
+SLOUGH = (51.51, -0.59)    # inside the London & South East England box
+CARDIFF = (51.48, -3.18)   # inside the Wales box
+MET_OFFICE_RSS_URL = (
+    "https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/UK"
+)
+
+
+def _rss_feed(*items):
+    body = "".join(
+        "<item><title>{}</title>"
+        "<link>https://www.metoffice.gov.uk/weather/warnings-and-advice/"
+        "uk-warnings</link><description>{}</description></item>".format(
+            title.replace("&", "&amp;"), description.replace("&", "&amp;"))
+        for title, description in items
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<rss version="2.0"><channel>'
+        "<title>Met Office warnings for UK</title>"
+        "<description>Weather warnings of severe and extreme weather "
+        "from the Met Office</description>"
+        f"{body}</channel></rss>"
+    )
+
+
+def _valid_window(start_hours, end_hours):
+    import main
+
+    now = datetime.now(main.LONDON)
+    fmt = "%H%M %a %d %b"
+    return "valid from {} to {}".format(
+        (now + timedelta(hours=start_hours)).strftime(fmt),
+        (now + timedelta(hours=end_hours)).strftime(fmt),
+    )
+
+
+def _warning_item(level, hazard, region, areas, start_hours=-2, end_hours=6):
+    headline = f"{level} warning of {hazard} affecting {region}"
+    return headline, f"{headline}: {areas} {_valid_window(start_hours, end_hours)}"
+
+
+def _mock_feed(monkeypatch, body):
+    """Point the weather check at the real feed URL but serve `body`
+    from memory; returns the list of URLs actually requested."""
+    import urllib.request
+
+    requested = []
+    payload = body.encode("utf-8") if isinstance(body, str) else body
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return payload if size is None or size < 0 else payload[:size]
+
+    def fake_urlopen(req, timeout=None):
+        requested.append(req.full_url)
+        return FakeResponse()
+
+    monkeypatch.setenv("RESCUENOW_MET_OFFICE_WARNINGS_URL", MET_OFFICE_RSS_URL)
+    monkeypatch.delenv("RESCUENOW_WEATHER_OVERRIDE", raising=False)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    return requested
+
+
+def test_rss_amber_warning_matching_pickup_region_triggers(monkeypatch):
+    import main
+
+    requested = _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "wind", "London & South East England",
+        "Bracknell Forest, Buckinghamshire, Greater London, Reading, "
+        "Slough, Surrey, Windsor and Maidenhead")))
+    found = main.met_office_warning_for(*SLOUGH, "Slough")
+    assert requested == [MET_OFFICE_RSS_URL]
+    assert found["trigger"] == "met_office"
+    assert "amber" in found["reason"]
+    assert "wind" in found["reason"]
+    assert "London & South East England" in found["reason"]
+
+    # Red qualifies for any hazard too.
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Red", "fog", "London & South East England", "Slough, Surrey")))
+    assert main.met_office_warning_for(*SLOUGH)["trigger"] == "met_office"
+
+
+def test_rss_yellow_rain_does_not_trigger(monkeypatch):
+    import main
+
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Yellow", "rain", "London & South East England",
+        "Greater London, Kent, Slough, Surrey")))
+    assert main.met_office_warning_for(*SLOUGH, "Slough") is None
+
+
+def test_rss_yellow_snow_ice_and_flood_trigger(monkeypatch):
+    import main
+
+    for hazard in ("snow", "snow, ice", "ice", "flood"):
+        _mock_feed(monkeypatch, _rss_feed(_warning_item(
+            "Yellow", hazard, "London & South East England",
+            "Buckinghamshire, Oxfordshire, Slough")))
+        found = main.met_office_warning_for(*SLOUGH)
+        assert found is not None, hazard
+        assert "yellow" in found["reason"]
+
+
+def test_rss_warning_for_another_region_does_not_trigger(monkeypatch):
+    import main
+
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "rain", "Wales", "Cardiff, Newport, Swansea")))
+    assert main.met_office_warning_for(*SLOUGH, "Slough") is None
+    # The same warning does trigger for a pickup inside its region.
+    assert main.met_office_warning_for(*CARDIFF) is not None
+
+
+def test_rss_expired_warning_does_not_trigger(monkeypatch):
+    import main
+
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "wind", "London & South East England", "Slough, Surrey",
+        start_hours=-30, end_hours=-5)))
+    assert main._fetch_met_office_warnings() == []
+    assert main.met_office_warning_for(*SLOUGH) is None
+
+
+def test_rss_not_yet_valid_warning_does_not_trigger(monkeypatch):
+    import main
+
+    # The feed carries warnings issued for future days; tomorrow's
+    # warning must not uplift today's quote.
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "snow", "London & South East England", "Slough, Surrey",
+        start_hours=24, end_hours=30)))
+    assert main._fetch_met_office_warnings() == []
+    assert main.met_office_warning_for(*SLOUGH) is None
+
+
+def test_rss_malformed_xml_returns_no_uplift(monkeypatch):
+    import main
+
+    for body in ("<rss><channel><item><title>Amber warning of wind",
+                 "not xml, not json",
+                 ""):
+        _mock_feed(monkeypatch, body)
+        assert main._fetch_met_office_warnings() == []
+        assert main.met_office_warning_for(*SLOUGH) is None
+
+    # A well-formed feed with no warning items (the usual state).
+    _mock_feed(monkeypatch, _rss_feed())
+    assert main._fetch_met_office_warnings() == []
+    assert main.met_office_warning_for(*SLOUGH) is None
+
+
+def test_rss_unknown_region_item_is_skipped(monkeypatch):
+    import main
+
+    # An unrecognised area must never be read as "applies everywhere".
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "wind", "Atlantis", "Somewhere")))
+    assert main._fetch_met_office_warnings() == []
+    assert main.met_office_warning_for(*SLOUGH) is None
+
+
+def test_rss_parser_maps_feed_region_names_and_validity():
+    import main
+
+    now = datetime(2026, 12, 18, 10, 30, tzinfo=main.LONDON)
+    feed = _rss_feed((
+        "Yellow warning of snow, ice affecting Highlands & Eilean Siar",
+        "Yellow warning of snow, ice affecting Highlands & Eilean Siar: "
+        "Highland, Na h-Eileanan Siar valid from 0600 Fri 18 Dec "
+        "to 2259 Fri 18 Dec",
+    ))
+    warnings = main._parse_met_office_rss(feed, now=now)
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["level"] == "yellow"
+    assert warning["hazard"] == "snow, ice"
+    # Feed says "Highlands"; the bounding-box name is "Highland".
+    assert warning["regions"] == ["Highland & Eilean Siar"]
+    assert warning["valid_from"] == "2026-12-18T06:00:00+00:00"
+    assert warning["valid_to"] == "2026-12-18T22:59:00+00:00"
+
+
+def test_rss_validity_spanning_new_year():
+    import main
+
+    now = datetime(2027, 1, 1, 1, 0, tzinfo=main.LONDON)
+    feed = _rss_feed((
+        "Amber warning of wind affecting Wales",
+        "Amber warning of wind affecting Wales: Cardiff, Swansea "
+        "valid from 1800 Thu 31 Dec to 0600 Fri 01 Jan",
+    ))
+    warnings = main._parse_met_office_rss(feed, now=now)
+    assert len(warnings) == 1
+    assert warnings[0]["valid_from"].startswith("2026-12-31T18:00")
+    assert warnings[0]["valid_to"].startswith("2027-01-01T06:00")
+
+
+def test_json_feed_still_works(monkeypatch):
+    import json
+
+    import main
+
+    _mock_feed(monkeypatch, json.dumps([{
+        "warningLevel": "Amber", "weatherType": "Wind",
+        "regions": ["London & South East England"],
+    }]))
+    assert main._fetch_met_office_warnings() == [{
+        "level": "amber", "hazard": "wind",
+        "regions": ["London & South East England"],
+    }]
+    assert main.met_office_warning_for(*SLOUGH)["trigger"] == "met_office"
+
+    _mock_feed(monkeypatch, json.dumps({"features": [{"properties": {
+        "level": "yellow", "hazard": "snow",
+        "regions": [{"name": "Wales"}],
+    }}]}))
+    assert main.met_office_warning_for(*CARDIFF)["trigger"] == "met_office"
+    assert main.met_office_warning_for(*SLOUGH) is None
+
+
+def test_rss_feed_drives_quote_uplift_end_to_end(client, monkeypatch):
+    _mock_feed(monkeypatch, _rss_feed(_warning_item(
+        "Amber", "wind", "London & South East England",
+        "Greater London, Slough, Surrey")))
+    r = client.post("/quotes", json={
+        "vehicle_class": "car", "distance_miles": 12,
+        "out_of_hours": False,
+        "pickup_lat": SLOUGH[0], "pickup_lng": SLOUGH[1],
+        "pickup_location": "Slough",
+    })
+    assert r.status_code == 200
+    q = r.json()["quote"]
+    assert q["weather_uplift_pence"] == 1377  # +15% of the £91.80 subtotal
+    assert q["weather_uplift_pct"] == 15
+    assert q["weather_trigger"] == "met_office"
+    assert "amber" in q["weather_reason"]
+    assert q["total_pence"] == 10557
+    # Cancellation/attendance fees never carry the uplift.
+    assert q["cancellation_fee_pence"] == 2500
+    assert q["attendance_fee_pence"] == 9000
