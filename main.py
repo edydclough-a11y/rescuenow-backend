@@ -257,6 +257,138 @@ def is_out_of_hours(when: datetime, rule: dict[str, Any]) -> bool:
     return local >= start or local < end
 
 
+# ---------------------------------------------------------------------------
+# Adverse weather uplift (Mario, 18 Dec 2026)
+# ---------------------------------------------------------------------------
+# +15% on the job total when severe weather affects the pickup area,
+# triggered by a Met Office warning (amber/red for any hazard, or yellow
+# for snow/ice/flooding) or by a manual dispatch override. Combined with
+# the out-of-hours uplift it is capped at +25% of the pre-uplift subtotal.
+# Cancellation and attendance fees never carry the uplift.
+WEATHER_UPLIFT_PCT = 15
+UPLIFT_CAP_PCT = 25
+_WEATHER_YELLOW_HAZARDS = ("snow", "ice", "flood")
+
+# Coarse Met Office warning-region bounding boxes (lat/lng), used only to
+# match a warning's region to the pickup point. Best-effort by design:
+# no match means no uplift, never an error.
+_MET_OFFICE_REGIONS: list[tuple[str, float, float, float, float]] = [
+    # name, lat_min, lat_max, lng_min, lng_max
+    ("Orkney & Shetland", 58.4, 61.0, -3.6, -0.7),
+    ("Highland & Eilean Siar", 56.3, 58.7, -8.8, -3.4),
+    ("Grampian", 56.7, 57.9, -3.9, -1.9),
+    ("Central, Tayside & Fife", 55.9, 56.9, -4.0, -2.0),
+    ("Strathclyde", 54.9, 56.3, -5.3, -3.6),
+    ("SW Scotland, Lothian Borders", 54.7, 56.1, -3.7, -1.9),
+    ("Northern Ireland", 54.0, 55.4, -8.3, -5.4),
+    ("North West England", 53.3, 55.0, -3.4, -1.9),
+    ("North East England", 54.4, 55.9, -2.3, -1.2),
+    ("Yorkshire & Humber", 53.3, 54.7, -2.2, -0.1),
+    ("Wales", 51.3, 53.4, -5.4, -2.6),
+    ("West Midlands", 51.9, 53.1, -3.1, -1.3),
+    ("East Midlands", 52.3, 53.6, -1.9, -0.1),
+    ("East of England", 51.7, 52.9, -0.6, 1.8),
+    ("South West England", 49.9, 51.9, -5.7, -1.7),
+    ("London & South East England", 50.7, 51.9, -1.9, 1.4),
+]
+
+
+def _fetch_met_office_warnings() -> list[dict[str, Any]]:
+    """Fetch current Met Office warnings from the configured feed.
+
+    The feed URL comes from RESCUENOW_MET_OFFICE_WARNINGS_URL and should
+    return a JSON document listing warning objects. Any failure — no URL
+    configured, network error, unexpected shape — returns an empty list:
+    no warning data means no uplift, and a quote is never blocked by the
+    weather check.
+    """
+    url = os.environ.get("RESCUENOW_MET_OFFICE_WARNINGS_URL", "").strip()
+    if not url:
+        return []
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"User-Agent": "RescueNow weather-check"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "ignore"))
+    except Exception:
+        logger.warning("met office warnings fetch failed", exc_info=True)
+        return []
+    if isinstance(payload, dict):
+        for key in ("warnings", "features", "data"):
+            if isinstance(payload.get(key), list):
+                payload = payload[key]
+                break
+        else:
+            payload = []
+    if not isinstance(payload, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        props = item.get("properties") if isinstance(item.get("properties"), dict) else item
+        level = str(props.get("warningLevel") or props.get("level") or props.get("severity") or "").lower()
+        hazard = str(props.get("weatherType") or props.get("hazard") or props.get("type") or "").lower()
+        regions_raw = props.get("regions") or props.get("areas") or props.get("region") or []
+        if isinstance(regions_raw, str):
+            regions = [regions_raw]
+        elif isinstance(regions_raw, list):
+            regions = [str(r.get("name") if isinstance(r, dict) else r) for r in regions_raw]
+        else:
+            regions = []
+        out.append({"level": level, "hazard": hazard, "regions": regions})
+    return out
+
+
+def _warning_qualifies(warning: dict[str, Any]) -> bool:
+    """Amber/red qualify for any hazard; yellow only for snow/ice/flood."""
+    level = warning["level"]
+    if "amber" in level or "red" in level:
+        return True
+    if "yellow" in level:
+        return any(h in warning["hazard"] for h in _WEATHER_YELLOW_HAZARDS)
+    return False
+
+
+def met_office_warning_for(
+    lat: Optional[float], lng: Optional[float], location_text: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Return {"trigger", "reason"} if a qualifying Met Office warning
+    covers the pickup point, else None. Never raises."""
+    try:
+        warnings = _fetch_met_office_warnings()
+        if not warnings:
+            return None
+        pickup_regions: set[str] = set()
+        if lat is not None and lng is not None:
+            pickup_regions = {
+                name for name, la0, la1, ln0, ln1 in _MET_OFFICE_REGIONS
+                if la0 <= lat <= la1 and ln0 <= lng <= ln1
+            }
+        for w in warnings:
+            if not _warning_qualifies(w):
+                continue
+            regions = w["regions"]
+            area = "your area"
+            if regions:
+                overlap = set(regions) & pickup_regions
+                if overlap:
+                    area = ", ".join(sorted(overlap))
+                elif location_text and any(r.lower() in location_text.lower() for r in regions):
+                    area = "your area"
+                else:
+                    continue  # warning is for somewhere else
+            level = "amber" if "amber" in w["level"] else "red" if "red" in w["level"] else "yellow"
+            hazard = w["hazard"] or "weather"
+            return {"trigger": "met_office",
+                    "reason": f"Met Office {level} warning — {hazard}, {area}"}
+        return None
+    except Exception:
+        logger.warning("met office warning check failed", exc_info=True)
+        return None
+
+
 def compute_quote(
     rule: dict[str, Any],
     vehicle_class: str,
@@ -264,6 +396,7 @@ def compute_quote(
     out_of_hours: bool,
     extras: Optional[list[dict[str, Any]]] = None,
     tariff: str = "emergency",
+    weather: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Itemised fare in pence. Pure function; the quotes table CHECKs
     (total = parts, payout + fee = total) hold by construction."""
@@ -281,7 +414,17 @@ def compute_quote(
 
     extras_pence = sum(int(e["amount_pence"]) for e in extras)
     subtotal = base + mileage + extras_pence
-    uplift = _pence(Decimal(subtotal) * Decimal(str(t["ooh_uplift_pct"])) / 100) if out_of_hours else 0
+    # Uplifts: out-of-hours (tariff rate) plus adverse weather (+15%),
+    # combined capped at +25% of the pre-uplift subtotal — so emergency
+    # OOH (+25% alone) leaves no room for weather, and planned OOH (+15%)
+    # + weather (+15%) lands on the +25% cap. uplift_pence stays the
+    # combined figure so total = base + mileage + uplift + extras holds.
+    ooh_pct = int(t["ooh_uplift_pct"]) if out_of_hours else 0
+    weather_pct = WEATHER_UPLIFT_PCT if weather else 0
+    combined_pct = min(ooh_pct + weather_pct, UPLIFT_CAP_PCT)
+    uplift = _pence(Decimal(subtotal) * Decimal(combined_pct) / 100) if combined_pct else 0
+    ooh_uplift = _pence(Decimal(subtotal) * Decimal(ooh_pct) / 100) if ooh_pct else 0
+    weather_uplift = uplift - ooh_uplift
     total = subtotal + uplift
 
     min_fare = int(t["min_fare_pence"])
@@ -307,6 +450,11 @@ def compute_quote(
         "extras_pence": extras_pence,
         "out_of_hours": out_of_hours,
         "uplift_pence": uplift,
+        "ooh_uplift_pence": ooh_uplift,
+        "weather_uplift_pence": weather_uplift,
+        "weather_uplift_pct": (combined_pct - ooh_pct) if weather else 0,
+        "weather_reason": weather.get("reason") if weather else None,
+        "weather_trigger": weather.get("trigger") if weather else None,
         "total_pence": total,
         "driver_payout_pence": payout,
         "platform_fee_pence": total - payout,
@@ -322,6 +470,7 @@ def quote_view(q: dict[str, Any]) -> dict[str, Any]:
     """Add human-readable GBP strings alongside the pence integers."""
     out = dict(q)
     for field in ("base_fee_pence", "mileage_pence", "uplift_pence", "extras_pence",
+                  "ooh_uplift_pence", "weather_uplift_pence",
                   "total_pence", "driver_payout_pence", "platform_fee_pence"):
         if field in out and out[field] is not None:
             out[field.replace("_pence", "_gbp")] = gbp(int(out[field]))
@@ -425,6 +574,8 @@ class SQLiteStore:
                     pricing_rule_id TEXT, vehicle_class TEXT NOT NULL,
                     distance_miles REAL NOT NULL, base_fee_pence INTEGER NOT NULL,
                     mileage_pence INTEGER NOT NULL, uplift_pence INTEGER NOT NULL DEFAULT 0,
+                    weather_uplift_pence INTEGER NOT NULL DEFAULT 0,
+                    weather_reason TEXT, weather_trigger TEXT,
                     extras_pence INTEGER NOT NULL DEFAULT 0, extras TEXT NOT NULL DEFAULT '[]',
                     total_pence INTEGER NOT NULL, driver_payout_pence INTEGER NOT NULL,
                     platform_fee_pence INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
@@ -482,6 +633,15 @@ class SQLiteStore:
                     "INSERT INTO service_areas (id, name, centre_lat, centre_lng, radius_km, is_active, created_at) VALUES (?,?,?,?,?,1,?)",
                     (_new_id(), "Slough & Berkshire", 51.5105, -0.595, 30, _now_iso()),
                 )
+        # Adverse-weather uplift columns (18 Dec 2026) for quotes tables
+        # created before they existed.
+        with self._connect() as conn:
+            quote_cols = {r["name"] for r in conn.execute("PRAGMA table_info(quotes)")}
+            for col, ddl in (("weather_uplift_pence", "INTEGER NOT NULL DEFAULT 0"),
+                             ("weather_reason", "TEXT"),
+                             ("weather_trigger", "TEXT")):
+                if col not in quote_cols:
+                    conn.execute(f"ALTER TABLE quotes ADD COLUMN {col} {ddl}")
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -958,9 +1118,32 @@ class SupabaseStore:
     def update_job(self, job_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
         return self._update("jobs", "id", job_id, fields)
 
+    # Columns added by migrations/003_quote_weather_uplift.sql. Until that
+    # migration is applied to Supabase, an insert naming them fails — so
+    # create_quote retries without them (see below).
+    WEATHER_QUOTE_COLUMNS = ("weather_uplift_pence", "weather_reason", "weather_trigger")
+
     def create_quote(self, quote: dict[str, Any]) -> dict[str, Any]:
-        self._insert("quotes", quote)
-        return self.get_quote(quote["id"])  # type: ignore[return-value]
+        try:
+            self._insert("quotes", quote)
+        except Exception as exc:
+            stripped = {k: v for k, v in quote.items()
+                        if k not in self.WEATHER_QUOTE_COLUMNS}
+            if len(stripped) == len(quote):
+                raise  # no weather columns to drop — a genuine failure
+            logger.warning(
+                "quotes insert with weather columns failed (%s); retrying "
+                "without them — migration 003 may not be applied yet", exc)
+            self._insert("quotes", stripped)
+        stored = self.get_quote(quote["id"])
+        if stored is None:
+            return quote
+        # Pre-migration the stored row has no weather columns; fill them back
+        # from the computed quote so the response keeps the itemised uplift.
+        # Totals were persisted either way, so amounts are unaffected.
+        for col in self.WEATHER_QUOTE_COLUMNS:
+            stored.setdefault(col, quote.get(col))
+        return stored
 
     def get_quote(self, quote_id: str) -> Optional[dict[str, Any]]:
         return self._row("quotes", id=quote_id)
@@ -1089,6 +1272,11 @@ class JobPatch(BaseModel):
     customer_notes: Optional[str] = Field(default=None, max_length=2000)
     access_notes: Optional[str] = Field(default=None, max_length=1000)
     scheduled_at: Optional[datetime] = None
+
+
+class WeatherOverrideIn(BaseModel):
+    mode: str = "auto"  # on | off | auto
+    reason: Optional[str] = Field(default=None, max_length=200)
 
 
 class DriverVehicleIn(BaseModel):
@@ -2139,7 +2327,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <section class="panel" id="p-help">
 <div class="card"><h2>Questions, answered straight</h2>
 <details><summary>Is this breakdown-cover insurance?</summary><p>No. Rescue Now is a booking and dispatch platform, pay-per-job, no membership. The attending independent operator is responsible for the recovery work.</p></details>
-<details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes.</p></details>
+<details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes. In severe weather an adverse-weather uplift of +15% may apply during Met Office weather warnings affecting your pickup area — it is always shown itemised in your quote before you book, and combined with any out-of-hours uplift the total uplift never exceeds +25%.</p></details>
 <details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the attendance fee applies (£90 emergency / £65 planned).</p></details>
 <details><summary>Where do you cover?</summary><p>All across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available. Our nationwide network is building, so availability varies by area and we never promise a truck where none is verified. Use the coverage checker with any UK postcode.</p></details>
 <details><summary>Who is liable if my vehicle is damaged?</summary><p>The independent operator who attends — your recovery contract is with them, and damage or disputes are between you and that operator (and their insurer). Rescue Now is booking technology only; we can pass messages and share the booking record, but we are not liable for the job. See our <a href="/terms">terms</a>.</p></details>
@@ -2163,7 +2351,7 @@ async function quote(){const m=+$("qm").value;$("qmiles").textContent=m;
  $("qout").innerHTML='<b class="big">'+gbp(q.total_pence)+'</b> fixed price<table>'+
  '<tr><td>Base (first 5 miles)</td><td>'+gbp(q.base_fee_pence)+'</td></tr>'+
  '<tr><td>Mileage ('+q.charged_miles+' charged miles)</td><td>'+gbp(q.mileage_pence)+'</td></tr>'+
- (q.uplift_pence?'<tr><td>Out-of-hours uplift</td><td>'+gbp(q.uplift_pence)+'</td></tr>':'')+
+ (q.weather_uplift_pence?'<tr><td>Out-of-hours uplift</td><td>'+gbp(q.ooh_uplift_pence||0)+'</td></tr><tr><td>Adverse weather uplift (+'+q.weather_uplift_pct+'%)'+(q.weather_reason?' — '+q.weather_reason:'')+'</td><td>'+gbp(q.weather_uplift_pence)+'</td></tr>':(q.uplift_pence?'<tr><td>Out-of-hours uplift</td><td>'+gbp(q.uplift_pence)+'</td></tr>':''))+
  (q.extras_pence?'<tr><td>Minimum-fare adjustment</td><td>'+gbp(q.extras_pence)+'</td></tr>':'')+
  '<tr><td>Cancellation once en route</td><td>'+gbp(q.cancellation_fee_pence)+'</td></tr></table>';}
 $("qm").oninput=quote;$("qv").onchange=quote;$("qt").onchange=quote;quote();
@@ -2541,7 +2729,7 @@ a{{color:#0b5cad}}.small{{font-size:12.5px;color:var(--mut);line-height:1.5}}
 <tr><td>Distance / price</td><td>{v("distance_miles")} miles · fixed price {v("price_gbp", "as quoted and confirmed before dispatch")}</td></tr>
 <tr><td>Photo description</td><td>{v("issue_description", "the client&rsquo;s mandatory vehicle photo and edited AI description on the booking record")}</td></tr>
 </table>
-<p>The fixed price is based on the client&rsquo;s photo and description. Of every charge, 75% is the operator&rsquo;s fee and 25% is Rescue Now&rsquo;s platform commission — that split is a separate arrangement between the operator and the platform and does not make Rescue Now a party to this contract or liable for the job.</p>
+<p>The fixed price is based on the client&rsquo;s photo and description. The fixed price may include an adverse-weather uplift of up to 15% during Met Office weather warnings affecting the pickup area; where it applies it is shown itemised in the quote before booking and forms part of the price the client accepts. Of every charge, 75% is the operator&rsquo;s fee and 25% is Rescue Now&rsquo;s platform commission — that split is a separate arrangement between the operator and the platform and does not make Rescue Now a party to this contract or liable for the job.</p>
 
 <h2>3. The operator agrees to</h2>
 <ul>
@@ -2682,6 +2870,7 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 
 <h2>4. Prices and the 75/25 split</h2>
 <p>Published tariffs, first 5 miles included: <b>emergency £75 base, £90 minimum</b> fare, +25% out of hours; <b>planned movement £55 base, £65 minimum</b> fare, +15% out of hours; then per mile by vehicle type, with a cheaper long rate after 30 miles. Every charge — job price, cancellation and attendance fees — is split <b>75% to the operator, 25% platform fee</b>. The platform never subsidises a job, and no operator is guaranteed any volume of work.</p>
+<p>Prices may include an adverse-weather uplift of up to 15% during Met Office weather warnings affecting the pickup area; it is always shown itemised in the quote before booking and forms part of the price the customer accepts. Combined with any out-of-hours uplift, the total uplift never exceeds 25% of the pre-uplift price. Cancellation and attendance fees never carry the uplift.</p>
 
 <h2>5. Damage, disputes and conflicts — between customer and operator</h2>
 <p>Any dispute or conflict about the recovery — damage, delay, quality, conduct, or anything that happened during the job — is <b>between the customer and the operator directly</b>. Rescue Now is not liable for it and does not decide it. As a courtesy we may pass messages and share the booking record, agreed price and photos we hold, but doing so does not make us a party to the dispute or liable for its outcome.</p>
@@ -2830,6 +3019,41 @@ def create_app(store: Any = None) -> FastAPI:
         when = body.scheduled_at or datetime.now(timezone.utc)
         return is_out_of_hours(when, rule)
 
+    # Manual adverse-weather override set via POST /admin/weather-override
+    # ({"mode": "on"|"off"|None, "reason": str|None}); None = automatic.
+    weather_override: dict[str, Any] = {"mode": None, "reason": None}
+
+    def resolve_weather(body: Any) -> Optional[dict[str, Any]]:
+        """Adverse-weather trigger for this quote. A manual dispatch
+        override (endpoint state first, then the RESCUENOW_WEATHER_OVERRIDE
+        env var) wins over the automatic Met Office check. Returns
+        {"trigger", "reason"} or None; never raises — no weather data
+        means no uplift, and a quote is never blocked by the check."""
+        mode = weather_override.get("mode")
+        reason = weather_override.get("reason")
+        if mode is None:
+            env_mode = os.environ.get("RESCUENOW_WEATHER_OVERRIDE", "").strip().lower()
+            if env_mode in ("on", "off"):
+                mode = env_mode
+                reason = os.environ.get("RESCUENOW_WEATHER_OVERRIDE_REASON", "").strip() or None
+        if mode == "off":
+            logger.info("weather uplift: manual override OFF — no uplift")
+            return None
+        if mode == "on":
+            r = reason or "Adverse weather — dispatch override"
+            logger.info("weather uplift: manual override ON (%s)", r)
+            return {"trigger": "manual_override", "reason": r}
+        try:
+            found = met_office_warning_for(
+                getattr(body, "pickup_lat", None), getattr(body, "pickup_lng", None),
+                getattr(body, "pickup_location", None))
+        except Exception:
+            logger.warning("weather uplift: met office check raised", exc_info=True)
+            return None
+        if found:
+            logger.info("weather uplift: met_office trigger (%s)", found["reason"])
+        return found
+
     def location_text(body: Any, kind: str) -> str:
         text = getattr(body, f"{kind}_location") or getattr(body, f"{kind}_postcode")
         lat, lng = getattr(body, f"{kind}_lat"), getattr(body, f"{kind}_lng")
@@ -2846,11 +3070,12 @@ def create_app(store: Any = None) -> FastAPI:
         rule = store.get_active_pricing_rule()
         distance, source = resolve_distance(body)
         ooh = resolve_ooh(body, rule)
+        weather = resolve_weather(body)
         extras = [e.model_dump() for e in body.extras]
         tariff = getattr(body, "request_type", None) or getattr(body, "tariff", "emergency") or "emergency"
         if tariff not in TARIFFS:
             raise HTTPException(status_code=422, detail="tariff/request_type must be emergency or planned")
-        breakdown = compute_quote(rule, vehicle, distance, ooh, extras, tariff=tariff)
+        breakdown = compute_quote(rule, vehicle, distance, ooh, extras, tariff=tariff, weather=weather)
         return rule, breakdown, source
 
     def store_job_and_quote(body: Any, customer: dict[str, Any], rule: dict[str, Any],
@@ -2884,6 +3109,9 @@ def create_app(store: Any = None) -> FastAPI:
             "base_fee_pence": breakdown["base_fee_pence"],
             "mileage_pence": breakdown["mileage_pence"],
             "uplift_pence": breakdown["uplift_pence"],
+            "weather_uplift_pence": breakdown["weather_uplift_pence"],
+            "weather_reason": breakdown.get("weather_reason"),
+            "weather_trigger": breakdown.get("weather_trigger"),
             "extras_pence": breakdown["extras_pence"],
             "extras": breakdown["extras"],
             "total_pence": breakdown["total_pence"],
@@ -2958,7 +3186,7 @@ def create_app(store: Any = None) -> FastAPI:
             "version": "1.9.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
-            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation", "uk_wide"],
+            "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation", "uk_wide", "weather_uplift"],
         }
 
     @app.get("/app", tags=["health"])
@@ -3035,7 +3263,38 @@ def create_app(store: Any = None) -> FastAPI:
                             "cancellation_fee_gbp": gbp(v["cancellation_fee_pence"]),
                             "included_miles": float(INCLUDED_MILES),
                             "driver_payout_pct": 75} for k, v in TARIFFS.items()},
+            "weather_uplift": {
+                "pct": WEATHER_UPLIFT_PCT,
+                "combined_cap_pct": UPLIFT_CAP_PCT,
+                "note": ("Prices may include an adverse-weather uplift of up to 15% during Met Office "
+                         "weather warnings affecting the pickup area; it is always shown itemised in "
+                         "the quote before booking and forms part of the price you accept. Combined "
+                         "with any out-of-hours uplift, total uplift never exceeds 25%. Cancellation "
+                         "and attendance fees never carry the uplift."),
+            },
         }
+
+    @app.get("/admin/weather-override", tags=["pricing"], dependencies=[Depends(require_api_key)])
+    def get_weather_override() -> dict[str, Any]:
+        return {
+            "override": dict(weather_override),
+            "env_override": os.environ.get("RESCUENOW_WEATHER_OVERRIDE") or None,
+            "weather_uplift_pct": WEATHER_UPLIFT_PCT,
+            "uplift_cap_pct": UPLIFT_CAP_PCT,
+        }
+
+    @app.post("/admin/weather-override", tags=["pricing"], dependencies=[Depends(require_api_key)])
+    def set_weather_override(body: WeatherOverrideIn) -> dict[str, Any]:
+        """Dispatch manual override for the adverse-weather uplift:
+        mode "on" forces it (with a reason), "off" suppresses it even
+        during warnings, "auto" returns to the Met Office check."""
+        if body.mode not in ("on", "off", "auto"):
+            raise HTTPException(status_code=422, detail="mode must be on, off or auto")
+        weather_override["mode"] = None if body.mode == "auto" else body.mode
+        weather_override["reason"] = (body.reason or "").strip() or None
+        logger.info("weather uplift: override set mode=%s reason=%s",
+                    body.mode, weather_override["reason"])
+        return {"override": dict(weather_override)}
 
     # -- quotes --------------------------------------------------------------
     @app.post("/quotes", tags=["quotes"])

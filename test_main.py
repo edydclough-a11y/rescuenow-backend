@@ -852,3 +852,168 @@ def test_contact_and_social_links(client):
         assert "mailto:rescuenowuk@outlook.com" in page.text, path
         assert "instagram.com/rescuenowuk" in page.text, path
         assert "facebook.com/profile.php?id=61597316173367" in page.text, path
+
+
+# ---------------------------------------------------------------------------
+# Adverse weather uplift (18 Dec 2026)
+# ---------------------------------------------------------------------------
+
+WEATHER = {"trigger": "met_office",
+           "reason": "Met Office amber warning — wind, your area"}
+
+
+def quote_weather(distance, vehicle_class="car", ooh=False, tariff="emergency",
+                  weather=WEATHER):
+    return compute_quote(DEFAULT_PRICING_RULE, vehicle_class, Decimal(str(distance)),
+                         ooh, None, tariff=tariff, weather=weather)
+
+
+def test_weather_uplift_alone():
+    q = quote_weather(12)  # subtotal 7500 + 7 x 240 = 9180
+    assert q["weather_uplift_pence"] == 1377  # 15% of £91.80
+    assert q["weather_uplift_pct"] == 15
+    assert q["ooh_uplift_pence"] == 0
+    assert q["uplift_pence"] == 1377
+    assert q["total_pence"] == 10557
+    assert q["weather_trigger"] == "met_office"
+    assert "amber" in q["weather_reason"]
+
+
+def test_weather_uplift_split_75_25_on_uplifted_total():
+    q = quote_weather(12)
+    assert q["driver_payout_pence"] + q["platform_fee_pence"] == q["total_pence"]
+    assert q["driver_payout_pence"] == 7918  # 75% of £105.57, rounded half-up
+    assert q["platform_fee_pence"] == 2639
+
+
+def test_weather_uplift_keeps_total_identity():
+    for distance in (0, 7.3, 29.9, 120):
+        for ooh in (False, True):
+            q = quote_weather(distance, ooh=ooh)
+            assert q["total_pence"] == (
+                q["base_fee_pence"] + q["mileage_pence"] + q["uplift_pence"] + q["extras_pence"]
+            )
+            assert q["uplift_pence"] == q["ooh_uplift_pence"] + q["weather_uplift_pence"]
+
+
+def test_planned_ooh_plus_weather_capped_at_25():
+    q = quote_weather(12, ooh=True, tariff="planned")  # subtotal 5500 + 7 x 195 = 6865
+    assert q["ooh_uplift_pence"] == 1030  # 15% of £68.65
+    assert q["uplift_pence"] == 1716  # capped at 25% of £68.65, not 30%
+    assert q["weather_uplift_pence"] == 686
+    assert q["weather_uplift_pct"] == 10  # only 10 points fit under the cap
+    assert q["total_pence"] == 8581
+
+
+def test_emergency_ooh_plus_weather_adds_nothing():
+    q = quote_weather(10, ooh=True)  # emergency OOH is already +25%
+    assert q["weather_uplift_pence"] == 0
+    assert q["weather_uplift_pct"] == 0
+    assert q["uplift_pence"] == 2175
+    assert q["total_pence"] == 10875
+
+
+def test_weather_never_touches_cancellation_or_attendance_fees():
+    q = quote_weather(12)
+    assert q["cancellation_fee_pence"] == 2500
+    assert q["attendance_fee_pence"] == 9000
+    qp = quote_weather(12, tariff="planned")
+    assert qp["cancellation_fee_pence"] == 2000
+    assert qp["attendance_fee_pence"] == 6500
+
+
+def test_no_weather_no_uplift_fields_change():
+    q = quote(17.5)
+    assert q["weather_uplift_pence"] == 0
+    assert q["weather_reason"] is None
+    assert q["weather_trigger"] is None
+    assert q["total_pence"] == 10500
+
+
+def test_pricing_endpoint_includes_weather_uplift(client):
+    body = client.get("/pricing").json()
+    assert body["weather_uplift"]["pct"] == 15
+    assert body["weather_uplift"]["combined_cap_pct"] == 25
+
+
+def test_terms_and_contract_mention_weather_uplift(client):
+    assert "adverse-weather uplift of up to 15%" in client.get("/terms").text
+    assert "adverse-weather uplift of up to 15%" in client.get("/contract").text
+
+
+def test_weather_manual_override_on_and_off(client):
+    r = client.post("/admin/weather-override", headers=HEADERS,
+                    json={"mode": "on", "reason": "Snow and ice — dispatch override"})
+    assert r.status_code == 200
+    r = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False})
+    q = r.json()["quote"]
+    assert q["weather_uplift_pence"] == 1377
+    assert q["weather_trigger"] == "manual_override"
+    assert q["weather_reason"] == "Snow and ice — dispatch override"
+    assert q["total_pence"] == 10557
+    # OFF suppresses the uplift entirely.
+    client.post("/admin/weather-override", headers=HEADERS, json={"mode": "off"})
+    r = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False})
+    q = r.json()["quote"]
+    assert q["weather_uplift_pence"] == 0
+    assert q["total_pence"] == 9180
+    client.post("/admin/weather-override", headers=HEADERS, json={"mode": "auto"})
+
+
+def test_weather_override_requires_key(client):
+    assert client.post("/admin/weather-override", json={"mode": "on"}).status_code == 401
+    assert client.get("/admin/weather-override").status_code == 401
+
+
+def test_weather_env_override(client, monkeypatch):
+    monkeypatch.setenv("RESCUENOW_WEATHER_OVERRIDE", "on")
+    monkeypatch.setenv("RESCUENOW_WEATHER_OVERRIDE_REASON", "Storm Eunice — env override")
+    r = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False})
+    q = r.json()["quote"]
+    assert q["weather_uplift_pence"] == 1377
+    assert q["weather_trigger"] == "manual_override"
+
+
+def test_met_office_trigger_and_graceful_failure(client, monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "met_office_warning_for",
+                        lambda lat, lng, text=None: dict(WEATHER))
+    r = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False,
+                                     "pickup_lat": 51.5, "pickup_lng": -0.6})
+    q = r.json()["quote"]
+    assert q["weather_uplift_pence"] == 1377
+    assert q["weather_trigger"] == "met_office"
+
+    def boom(lat, lng, text=None):
+        raise RuntimeError("feed down")
+
+    monkeypatch.setattr(main, "met_office_warning_for", boom)
+    r = client.post("/quotes", json={"vehicle_class": "car", "distance_miles": 12,
+                                     "out_of_hours": False})
+    assert r.status_code == 200  # a broken weather feed never blocks a quote
+    assert r.json()["quote"]["weather_uplift_pence"] == 0
+
+
+def test_weather_uplift_stored_on_quote_record(client):
+    client.post("/admin/weather-override", headers=HEADERS,
+                json={"mode": "on", "reason": "Storm — dispatch override"})
+    r = client.post("/quotes", headers=HEADERS, json={
+        "vehicle_class": "car", "distance_miles": 12, "out_of_hours": False,
+        "customer": CUSTOMER,
+        "pickup_location": "Slough", "dropoff_location": "Reading",
+    })
+    body = r.json()
+    assert body["stored"] is True
+    assert body["quote"]["weather_uplift_pence"] == 1377
+    assert body["quote"]["weather_trigger"] == "manual_override"
+    assert body["quote"]["total_pence"] == 10557
+    job = client.get(f"/jobs/{body['job_id']}", headers=HEADERS).json()
+    assert job["quote"]["weather_uplift_pence"] == 1377
+    assert job["quote"]["weather_reason"] == "Storm — dispatch override"
+    assert job["quote"]["total_pence"] == 10557
+    client.post("/admin/weather-override", headers=HEADERS, json={"mode": "auto"})
