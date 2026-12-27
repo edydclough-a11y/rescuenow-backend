@@ -571,7 +571,7 @@ def test_home_page_tabs_and_tools(client):
     # coverage checker accepts UK postcodes nationwide, honest availability
     for pc in ("SL1", "M1", "EH1", "CF10"):
         assert pc in page.text
-    assert "never promise a truck where none is verified" in page.text
+    assert "never promise a truck where none is approved" in page.text
     assert "setView([54.5,-3.5],6)" in page.text  # live map defaults to UK view
 
 

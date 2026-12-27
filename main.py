@@ -2042,7 +2042,7 @@ button.go{width:100%;padding:15px;margin-top:16px;border:0;border-radius:10px;ba
 <header><div class="wrap">
   <div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE NOW</span></div>
   <h1>Broken down? We&rsquo;ll come and get you.</h1>
-  <p class="sub">Emergency vehicle rescue and planned vehicle movements across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available; we never promise a truck where none is verified. Fixed, transparent prices — no membership, no call-centre runaround.</p>
+  <p class="sub">Emergency vehicle rescue and planned vehicle movements across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a local operator whose documents we have checked and approved is available; we never promise a truck where none is approved. Fixed, transparent prices — no membership, no call-centre runaround.</p>
   <div class="deal">
     <div><b>£90</b><span>emergency minimum, first 5 miles in £75 base</span></div>
     <div><b>£65</b><span>planned movement minimum, booked ahead</span></div>
@@ -2286,7 +2286,7 @@ __RN_ICON_LINKS__
     <p class="hint">No documents, no dispatch — Mario checks your licence and insurance photos before your first job. That's what keeps the work legit for everyone.</p>
     <label for="invite">Invite code (only if Mario gave you one)</label><input id="invite" autocomplete="off">
     <input class="hp" id="website" tabindex="-1" autocomplete="off" aria-hidden="true">
-    <div class="consent"><input type="checkbox" id="consent"><span>I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: I am an independent operator, the recovery contract is between me and the customer, and I alone am responsible for my work, insurance, licences, damage, disputes and my own taxes (income tax, NI, VAT) on the 75% I am paid. I'm happy for Rescue Now to store these details and contact me about operator work, and I understand I won't be dispatched until my documents are verified. *</span></div>
+    <div class="consent"><input type="checkbox" id="consent"><span>I accept the <a href="/terms" target="_blank">Rescue Now terms</a>: I am an independent operator, the recovery contract is between me and the customer, and I alone am responsible for my work, insurance, licences, damage, disputes and my own taxes (income tax, NI, VAT) on the 75% I am paid. I'm happy for Rescue Now to store these details and contact me about operator work. I confirm the documents I upload are genuine, I will keep my licence and insurance continuously in force, I will tell Rescue Now before they change, are cancelled or expire, and I understand I won't be dispatched until my documents have been checked and approved — or while any of them is out of date. *</span></div>
     <div class="consent"><input type="checkbox" id="contract_accepted"><span>I accept and e-sign the standing <a href="/contract" target="_blank">Client–Operator Recovery Contract</a> for every job I accept (Rescue Now is booking technology only, not a party), and I will e-sign again per job when dispatched. *</span></div>
     <label for="contract_signature_name">Type your full name to sign *</label><input id="contract_signature_name" autocomplete="name" placeholder="Your full name = your electronic signature">
     <div class="err" id="err"></div>
@@ -2479,7 +2479,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <header><div class="wrap">
 <div style="display:flex;align-items:center;gap:10px">__RN_LOGO__<span class="brand">RESCUE <span>NOW</span></span></div>
 <h1>Broken down anywhere in the UK? Fixed price. No membership.</h1>
-<p class="sub">Instant quote below, honest tools, and a verified local operator dispatched once you confirm. UK-wide across England, Scotland, Wales and Northern Ireland — our nationwide network is building, so availability depends on verified operators near you. We never promise a truck where none is verified.</p>
+<p class="sub">Instant quote below, honest tools, and a local operator — documents checked and approved by us — dispatched once you confirm. UK-wide across England, Scotland, Wales and Northern Ireland — our nationwide network is building, so availability depends on approved operators near you. We never promise a truck where none is approved.</p>
 <div class="stats">
 <div><b>£90</b><span>emergency minimum fare</span></div>
 <div><b>£65</b><span>planned movement minimum</span></div>
@@ -2565,7 +2565,7 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <label>Average job price £</label><input id="op" type="number" value="110">
 <div class="out" id="oout"></div>
 <button class="act" onclick="location.href='/operator-signup'">Register as an operator →</button>
-<p class="small">No operator is dispatchable until licence and hire-and-reward insurance are verified and approved. Already registered? <a href="/operator-documents">Upload documents</a>.</p></div>
+<p class="small">No operator is dispatchable until licence and hire-and-reward insurance are checked and approved. Already registered? <a href="/operator-documents">Upload documents</a>.</p></div>
 </section>
 
 <section class="panel" id="p-help">
@@ -2573,10 +2573,10 @@ details p{font-size:14.5px}.check label{font-weight:400;display:flex;gap:10px;al
 <details><summary>Is this breakdown-cover insurance?</summary><p>No. Rescue Now is a booking and dispatch platform, pay-per-job, no membership. The attending independent operator is responsible for the recovery work.</p></details>
 <details><summary>Why is the price fixed?</summary><p>Published tariffs: emergency £75 base/£90 minimum, planned £55 base/£65 minimum, first 5 miles included, per-mile by vehicle, long rate after 30 miles. No bidding, no waiting for quotes. In severe weather an adverse-weather uplift of +15% may apply during Met Office weather warnings affecting your pickup area — it is always shown itemised in your quote before you book, and combined with any out-of-hours uplift the total uplift never exceeds +25%.</p></details>
 <details><summary>What if my vehicle description is wrong?</summary><p>We may re-quote on arrival. If the job can't proceed due to misdescription, wrong location or no-show, the attendance fee applies (£90 emergency / £65 planned).</p></details>
-<details><summary>Where do you cover?</summary><p>All across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a verified local operator is available. Our nationwide network is building, so availability varies by area and we never promise a truck where none is verified. Use the coverage checker with any UK postcode.</p></details>
+<details><summary>Where do you cover?</summary><p>All across the UK — England, Scotland, Wales and Northern Ireland. Requests are accepted UK-wide and matched where a local operator whose documents we have checked and approved is available. Our nationwide network is building, so availability varies by area and we never promise a truck where none is approved. Use the coverage checker with any UK postcode.</p></details>
 <details><summary>Who is liable if my vehicle is damaged?</summary><p>The independent operator who attends — your recovery contract is with them, and damage or disputes are between you and that operator (and their insurer). Rescue Now is booking technology only; we can pass messages and share the booking record, but we are not liable for the job. See our <a href="/terms">terms</a>.</p></details>
 <details><summary>Who pays tax on a job?</summary><p>Each side pays its own. Operators keep 75% of every charge and are solely responsible for their income tax, National Insurance and VAT. Customers are responsible for any tax or charge that is legally theirs.</p></details>
-<details><summary>Are operators verified?</summary><p>Licence and hire-and-reward insurance must be uploaded, checked and approved before any operator is dispatched.</p></details>
+<details><summary>Are operators checked?</summary><p>Yes. Before any operator is dispatched, we check their driving licence and hire-and-reward insurance certificate and record the date we checked them. Operators must keep their cover in force and tell us before it changes or expires, and an operator whose documents are out of date is not dispatched. The operator stays responsible for their own insurance at all times — see our <a href="/terms">terms</a>.</p></details>
 </div></section>
 <p class="small">Rescue Now is a booking platform, not breakdown-cover insurance and not the recovery operator. Damage, disputes and taxes sit with the customer and operator — see our <a href="/terms">terms</a> and the <a href="/contract">client–operator contract</a> both sides e-sign. In a genuine emergency call 999 first.</p>
 <p class="small">Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
@@ -2603,7 +2603,7 @@ $("pcbtn").onclick=()=>{const pc=$("pc").value.trim().toUpperCase().replace(/\s+
  const valid=/^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$/.test(pc)||/^[A-Z]{1,2}\d[A-Z\d]?$/.test(pc);
  $("pcout").style.display="block";
  $("pcout").innerHTML=valid
- ?"<b style='color:var(--ok)'>UK-wide request accepted for "+pc+".</b> Rescue Now covers England, Scotland, Wales and Northern Ireland. Our nationwide network is building, so availability depends on verified local operators near you — send the request and dispatch confirms honestly whether an approved operator can cover you, at the fixed price, before anything is dispatched. We never promise a truck where none is verified."
+ ?"<b style='color:var(--ok)'>UK-wide request accepted for "+pc+".</b> Rescue Now covers England, Scotland, Wales and Northern Ireland. Our nationwide network is building, so availability depends on approved local operators near you — send the request and dispatch confirms honestly whether an approved operator can cover you, at the fixed price, before anything is dispatched. We never promise a truck where none is approved."
  :"<b>Enter a valid UK postcode</b> (e.g. SL1, M1 1AA, EH1 1AA, CF10 1AA) and we'll check it UK-wide.";};
 function payload(){const cap=+$("gvw").value-+$("kerb").value,v=+$("vw").value;
  $("payout").innerHTML=!v?"Payload available: <b>"+cap+" kg</b>. Enter your vehicle weight."
@@ -3127,12 +3127,23 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 <p>Each side pays its own taxes. Operators are solely responsible for declaring and paying tax on their earnings (income tax, National Insurance and VAT where applicable). Customers are responsible for any tax or charge that is legally theirs. Rescue Now accounts only for tax on its own platform fee.</p>
 
 <h2>8. Safety and legality</h2>
-<p>In a genuine emergency, or anywhere unsafe, call 999 first. Operators must only accept work they are licensed and insured to do; planned movements of vehicles that are not broken down can require an operator licence for trucks over 3,500kg, and operators must decline work they are not legal for. No operator is dispatched until their licence and hire-and-reward insurance have been checked and approved — that check is for platform standards and does not make Rescue Now responsible for the operator&rsquo;s work.</p>
+<p>In a genuine emergency, or anywhere unsafe, call 999 first. Operators must only accept work they are licensed and insured to do; planned movements of vehicles that are not broken down can require an operator licence for trucks over 3,500kg, and operators must decline work they are not legal for. No operator is dispatched until their licence and hire-and-reward insurance have been checked and approved (see section 9) — that check does not make Rescue Now responsible for the operator&rsquo;s work, or for keeping the operator&rsquo;s cover in force.</p>
 
-<h2>9. UK-wide coverage — honest availability</h2>
-<p>Rescue Now accepts requests <b>all across the UK — England, Scotland, Wales and Northern Ireland</b> — and recruits operators nationwide. Our network is building, so availability depends on verified local operators near the pickup. A request is matched only where an approved operator is available; we never promise a truck where none is verified, and dispatch confirms availability and price before anything is dispatched.</p>
+<h2>9. Operator documents — what we check, and what operators promise</h2>
+<p>Before an operator is approved, we check the documents they upload: their driving licence and their motor insurance certificate. We record the date the check is made. The check confirms that the documents were seen by us and, on their face, appeared to cover the work and the vehicle declared, on that date. It is not a guarantee that an operator&rsquo;s cover remains in force after that date, and it does not transfer any of the operator&rsquo;s responsibilities to Rescue Now.</p>
+<p>By signing up, every operator promises us that:</p>
+<ul>
+<li>every document they upload is genuine, complete, and theirs (or their business&rsquo;s) to rely on;</li>
+<li>their driving licence and insurance will stay continuously in force while they are registered, with no gap in cover;</li>
+<li>they will tell us <b>before</b> any change to their cover — including cancellation, non-renewal, or a change of vehicle or insurer — and will upload renewed documents before the current ones expire;</li>
+<li>they will not accept or carry out any job at a time when their documents are expired, cancelled, or do not cover that job.</li>
+</ul>
+<p>An operator whose required documents are expired, cancelled or not yet checked is suspended and will not be dispatched until renewed documents have been uploaded and checked. The operator indemnifies Rescue Now against claims, losses, costs, fines and penalties that arise because the operator&rsquo;s documents were false, incomplete or not in force, or because the operator did work they were not licensed or insured to do.</p>
 
-<h2>10. Accepting these terms</h2>
+<h2>10. UK-wide coverage — honest availability</h2>
+<p>Rescue Now accepts requests <b>all across the UK — England, Scotland, Wales and Northern Ireland</b> — and recruits operators nationwide. Our network is building, so availability depends on local operators whose documents we have checked and approved. A request is matched only where an approved operator is available; we never promise a truck where none is approved, and dispatch confirms availability and price before anything is dispatched.</p>
+
+<h2>11. Accepting these terms</h2>
 <p>By ticking the acceptance box on the rescue request or operator sign-up, you accept these terms. If you do not accept them, do not use the platform. We may update these terms; the version on this page when you book or sign up is the one that applies to that booking or sign-up.</p>
 
 <p class="small">Rescue Now · UK-wide · <a href="/contract">Client–Operator Contract</a> · <a href="/">Home</a> · <a href="/request-rescue">Request rescue</a> · <a href="/operator-signup">Drive with us</a><br>Contact: <a href="mailto:rescuenowuk@outlook.com">rescuenowuk@outlook.com</a> · <a href="https://www.instagram.com/rescuenowuk/" target="_blank" rel="noreferrer">Instagram @rescuenowuk</a> · <a href="https://www.facebook.com/profile.php?id=61597316173367" target="_blank" rel="noreferrer">Facebook</a></p>
@@ -3175,7 +3186,7 @@ a{color:#0b5cad}.small{font-size:12.5px;color:var(--mut);line-height:1.5}
 
 <h2>Why we use it</h2>
 <ul>
-<li>To match a recovery request with an available verified operator, share the job details each side needs, provide navigation, take and split payment (75% operator / 25% platform), pay operators, and handle cancellations, attendance charges and disputes.</li>
+<li>To match a recovery request with an available approved operator, share the job details each side needs, provide navigation, take and split payment (75% operator / 25% platform), pay operators, and handle cancellations, attendance charges and disputes.</li>
 <li>To verify operators are legally entitled to do the work (licence category and hire-and-reward insurance) before they can be dispatched.</li>
 <li>To keep the platform secure and prevent fraud.</li>
 </ul>
