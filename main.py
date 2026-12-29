@@ -80,6 +80,8 @@ payments table already carries provider fields for it.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import html as _html
@@ -90,6 +92,7 @@ import secrets
 import time as _time
 import sqlite3
 import uuid
+import zlib
 from datetime import datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -854,6 +857,56 @@ class SQLiteStore:
                     verification_status TEXT NOT NULL DEFAULT 'pending',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+                    phone TEXT, name TEXT, password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL, user_id TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS verification_checks (
+                    id TEXT PRIMARY KEY, driver_id TEXT NOT NULL,
+                    reference TEXT, trigger TEXT, outcome TEXT NOT NULL,
+                    checks TEXT NOT NULL DEFAULT '[]',
+                    blockers TEXT NOT NULL DEFAULT '[]',
+                    ambiguities TEXT NOT NULL DEFAULT '[]',
+                    policy TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS dispatch_offers (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                    driver_id TEXT NOT NULL, reference TEXT,
+                    rank INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'offered',
+                    distance_miles REAL,
+                    created_at TEXT NOT NULL, expires_at TEXT,
+                    responded_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS staff_queue (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, reason TEXT NOT NULL,
+                    job_id TEXT, driver_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL, resolved_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS operator_notifications (
+                    id TEXT PRIMARY KEY, driver_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, message TEXT NOT NULL,
+                    created_at TEXT NOT NULL, read_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS legal_log (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '', raised_by TEXT,
+                    reference TEXT, status TEXT NOT NULL DEFAULT 'open',
+                    received_at TEXT NOT NULL, deadline TEXT,
+                    escalate_to_mario INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL, updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS chat_transcripts (
+                    id TEXT PRIMARY KEY, account_id TEXT, role TEXT NOT NULL,
+                    reference TEXT, job_id TEXT,
+                    user_message TEXT NOT NULL, assistant_reply TEXT NOT NULL,
+                    intent TEXT, created_at TEXT NOT NULL
+                );
                 """
             )
             row = conn.execute("SELECT id FROM pricing_rules WHERE name = 'Launch default'").fetchone()
@@ -1139,6 +1192,152 @@ class SQLiteStore:
         _, total = self.list_drivers(verification_status=verification_status, is_online=is_online, limit=0)
         return total
 
+    # -- accounts (Phase 1 portals) -----------------------------------------
+    def create_account(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("accounts", row)
+        return self._one("SELECT * FROM accounts WHERE id = ?", (row["id"],))  # type: ignore[return-value]
+
+    def find_account_by_email(self, email: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM accounts WHERE lower(email) = lower(?)", (email.strip(),))
+
+    def find_account_by_user_id(self, user_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM accounts WHERE user_id = ?", (user_id,))
+
+    def get_account(self, account_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM accounts WHERE id = ?", (account_id,))
+
+    def update_account(self, account_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        fields = dict(fields)
+        fields["updated_at"] = _now_iso()
+        return self._update("accounts", "id", account_id, fields)
+
+    def find_user_by_email(self, email: str, role: Optional[str] = None) -> Optional[dict[str, Any]]:
+        sql = "SELECT * FROM users WHERE lower(email) = lower(?)"
+        params: list[Any] = [email.strip()]
+        if role:
+            sql += " AND role = ?"
+            params.append(role)
+        return self._one(sql, tuple(params))
+
+    def find_customer_by_phone(self, phone: str) -> Optional[dict[str, Any]]:
+        target = _normalise_phone(phone)
+        for row in self._all("SELECT * FROM users WHERE role = 'customer'"):
+            if _normalise_phone(row["phone"]) == target:
+                return row
+        return None
+
+    # -- automation records (Phase 2) ---------------------------------------
+    def add_verification_check(self, row: dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        for key in ("checks", "blockers", "ambiguities", "policy"):
+            r[key] = json.dumps(r.get(key) or ([] if key != "policy" else {}))
+        self._insert("verification_checks", r)
+        return self.list_verification_checks(driver_id=r["driver_id"], limit=1)[0]
+
+    def list_verification_checks(self, *, driver_id: Optional[str] = None,
+                                 limit: int = 50) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM verification_checks"
+        params: tuple = ()
+        if driver_id:
+            sql += " WHERE driver_id = ?"
+            params = (driver_id,)
+        rows = self._all(sql + " ORDER BY created_at DESC", params)
+        out = []
+        for r in rows[:limit]:
+            r = dict(r)
+            for key in ("checks", "blockers", "ambiguities", "policy"):
+                try:
+                    r[key] = json.loads(r.get(key) or ("{}" if key == "policy" else "[]"))
+                except (ValueError, TypeError):
+                    r[key] = {} if key == "policy" else []
+            out.append(r)
+        return out
+
+    def create_offer(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("dispatch_offers", row)
+        return self.get_offer(row["id"])  # type: ignore[return-value]
+
+    def get_offer(self, offer_id: str) -> Optional[dict[str, Any]]:
+        return self._one("SELECT * FROM dispatch_offers WHERE id = ?", (offer_id,))
+
+    def list_offers(self, job_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM dispatch_offers WHERE job_id = ? ORDER BY created_at", (job_id,))
+
+    def update_offer(self, offer_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return self._update("dispatch_offers", "id", offer_id, fields)
+
+    def enqueue_staff_item(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("staff_queue", row)
+        return self._one("SELECT * FROM staff_queue WHERE id = ?", (row["id"],))  # type: ignore[return-value]
+
+    def list_staff_queue(self, *, status: Optional[str] = None) -> list[dict[str, Any]]:
+        if status:
+            return self._all("SELECT * FROM staff_queue WHERE status = ? ORDER BY created_at DESC", (status,))
+        return self._all("SELECT * FROM staff_queue ORDER BY created_at DESC")
+
+    def resolve_staff_item(self, item_id: str) -> Optional[dict[str, Any]]:
+        return self._update("staff_queue", "id", item_id,
+                            {"status": "resolved", "resolved_at": _now_iso()})
+
+    def notify_operator(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("operator_notifications", row)
+        return self._one("SELECT * FROM operator_notifications WHERE id = ?", (row["id"],))  # type: ignore[return-value]
+
+    def list_notifications(self, driver_id: str, *, unread_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM operator_notifications WHERE driver_id = ?"
+        if unread_only:
+            sql += " AND read_at IS NULL"
+        return self._all(sql + " ORDER BY created_at DESC", (driver_id,))
+
+    def mark_notifications_read(self, driver_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE operator_notifications SET read_at = ? WHERE driver_id = ? AND read_at IS NULL",
+                         (_now_iso(), driver_id))
+
+    def add_legal_entry(self, row: dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        r["escalate_to_mario"] = 1 if r.get("escalate_to_mario") else 0
+        self._insert("legal_log", r)
+        return self.get_legal_entry(r["id"])  # type: ignore[return-value]
+
+    def get_legal_entry(self, entry_id: str) -> Optional[dict[str, Any]]:
+        row = self._one("SELECT * FROM legal_log WHERE id = ?", (entry_id,))
+        if row is not None:
+            row["escalate_to_mario"] = bool(row.get("escalate_to_mario"))
+        return row
+
+    def list_legal_entries(self) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM legal_log ORDER BY created_at DESC")
+        for r in rows:
+            r["escalate_to_mario"] = bool(r.get("escalate_to_mario"))
+        return rows
+
+    def update_legal_entry(self, entry_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        fields = dict(fields)
+        if "escalate_to_mario" in fields:
+            fields["escalate_to_mario"] = 1 if fields["escalate_to_mario"] else 0
+        fields["updated_at"] = _now_iso()
+        self._update("legal_log", "id", entry_id, fields)
+        return self.get_legal_entry(entry_id)
+
+    def add_chat_message(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._insert("chat_transcripts", row)
+        return row
+
+    def list_chat_messages(self, *, account_id: Optional[str] = None,
+                           limit: int = 50) -> list[dict[str, Any]]:
+        if account_id:
+            return self._all("SELECT * FROM chat_transcripts WHERE account_id = ? ORDER BY created_at DESC",
+                             (account_id,))[:limit]
+        return self._all("SELECT * FROM chat_transcripts ORDER BY created_at DESC")[:limit]
+
+    def read_document_bytes(self, path: str) -> Optional[bytes]:
+        base = Path(os.environ.get("RESCUENOW_DOC_DIR", "/tmp/rescuenow-docs"))
+        target = base / path
+        if not target.is_file():
+            return None
+        return target.read_bytes()
+
 
 def _driver_view(user: dict[str, Any], profile: Optional[dict[str, Any]],
                  vehicles: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1176,6 +1375,1091 @@ def _driver_view(user: dict[str, Any], profile: Optional[dict[str, Any]],
         ],
         "created_at": user.get("created_at"),
     }
+
+
+# --------------------------------------------------------------------------
+# Accounts, sessions and password hashing (Phase 1: authenticated portals)
+# --------------------------------------------------------------------------
+
+SESSION_COOKIE = "rn_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+_PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS)
+    return "pbkdf2_sha256${}${}${}".format(
+        _PBKDF2_ITERATIONS,
+        base64.urlsafe_b64encode(salt).decode(),
+        base64.urlsafe_b64encode(digest).decode())
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, iterations, salt_b64, digest_b64 = stored.split("$")
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode())
+        expected = base64.urlsafe_b64decode(digest_b64.encode())
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, int(iterations))
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def _is_production_env() -> bool:
+    return bool(os.environ.get("RENDER")) or os.environ.get(
+        "ENVIRONMENT", "").lower() == "production" or os.environ.get(
+        "RESCUENOW_ENV", "").lower() == "production"
+
+
+def auth_secret() -> str:
+    """Session signing secret. Production must configure AUTH_SECRET (or
+    SESSION_SECRET); a missing secret in production is a startup error.
+    Locally/tests fall back to a documented dev-only default."""
+    secret = os.environ.get("AUTH_SECRET") or os.environ.get("SESSION_SECRET")
+    if secret:
+        return secret
+    if _is_production_env():
+        raise RuntimeError(
+            "AUTH_SECRET (or SESSION_SECRET) must be set in production — "
+            "refusing to sign sessions with a default secret")
+    logger.warning("AUTH_SECRET not set — using the dev-only default session secret")
+    return "dev-only-insecure-session-secret-do-not-use-in-production"
+
+
+def make_session_token(account: dict[str, Any]) -> str:
+    payload = {
+        "aid": account["id"], "role": account["role"],
+        "exp": int(_time.time()) + SESSION_TTL_SECONDS,
+    }
+    raw = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    sig = hmac.new(auth_secret().encode(), raw.encode(), hashlib.sha256).digest()
+    return raw + "." + base64.urlsafe_b64encode(sig).decode().rstrip("=")
+
+
+def parse_session_token(token: Optional[str]) -> Optional[dict[str, Any]]:
+    if not token or "." not in token:
+        return None
+    raw, _, sig_b64 = token.partition(".")
+    try:
+        expected = hmac.new(auth_secret().encode(), raw.encode(), hashlib.sha256).digest()
+        given = base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4))
+        if not hmac.compare_digest(expected, given):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    except Exception:
+        return None
+    if int(payload.get("exp") or 0) < int(_time.time()):
+        return None
+    return payload
+
+
+def seed_staff_account(store: Any, email: str, password: str) -> dict[str, Any]:
+    """Create (or return) the staff account for `email`. Staff accounts are
+    only ever created this way — env seed at startup or an explicit one-off
+    call — never through a public sign-up."""
+    email = email.strip().lower()
+    existing = store.find_account_by_email(email)
+    if existing is not None:
+        return existing
+    return store.create_account({
+        "id": _new_id(), "email": email, "phone": None, "name": "Rescue Now staff",
+        "password_hash": hash_password(password), "role": "staff",
+        "user_id": None, "created_at": _now_iso(), "updated_at": _now_iso(),
+    })
+
+
+def ensure_staff_from_env(store: Any) -> None:
+    email = os.environ.get("STAFF_EMAIL", "").strip()
+    password = os.environ.get("STAFF_PASSWORD", "")
+    if email and password:
+        seed_staff_account(store, email, password)
+
+
+# --------------------------------------------------------------------------
+# Document text extraction (stdlib only)
+# --------------------------------------------------------------------------
+
+def _pdf_stream_texts(data: bytes) -> str:
+    """Best-effort text-layer extraction from a PDF using only the stdlib:
+    inflate FlateDecode streams and pull the (text) Tj / [..] TJ operands.
+    Scanned-image PDFs have no text layer and yield "" — callers treat that
+    as 'text not extractable', never as a failed check."""
+    if b"%PDF" not in data[:1024]:
+        return ""
+    chunks: list[str] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+        raw = match.group(1)
+        try:
+            content = zlib.decompress(raw)
+        except Exception:
+            content = raw
+        for tj in re.finditer(rb"\[(.*?)\]\s*TJ", content, re.S):
+            parts = re.findall(rb"\((?:\\.|[^\\()])*\)", tj.group(1))
+            chunks.append(b"".join(p[1:-1] for p in parts))
+        for tj in re.finditer(rb"\((?:\\.|[^\\()])*\)\s*Tj", content):
+            chunks.append(tj.group(0)[1:tj.group(0).rfind(b")")])
+    text = b" ".join(chunks).decode("latin-1", errors="replace")
+    text = text.replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_document_text(store: Any, doc: dict[str, Any]) -> str:
+    """Text layer of an uploaded document, or "" when it cannot be read
+    (image upload, scanned PDF, storage miss). PDF uploads only — photos
+    would need OCR, which this stack deliberately does not bundle."""
+    path = doc.get("storage_path") or ""
+    if not path.lower().endswith(".pdf"):
+        return ""
+    try:
+        data = store.read_document_bytes(path)
+    except Exception:
+        logger.exception("could not read document bytes for %s", path)
+        return ""
+    if not data:
+        return ""
+    return _pdf_stream_texts(data)
+
+
+# --------------------------------------------------------------------------
+# Automated operator verification (Phase 2, full-auto policy)
+# --------------------------------------------------------------------------
+# Policy (Mario, 29 Dec 2026): approval is fully automated. A case is only
+# ever blocked by HARD absence — no licence document, no insurance document,
+# or a document whose expiry date has already passed. Everything else that
+# is imperfect (conflicting hire-and-reward wording, cover held under a
+# company policy with the operator as named driver, categories evidenced
+# indirectly) is an AMBIGUITY: with AUTO_APPROVE_AMBIGUOUS on (the default)
+# the operator is approved anyway and the ambiguity is written to the audit
+# log verbatim. Wording is always "checked and approved" with the check
+# date — never "verified" or "guaranteed".
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def auto_approve_ambiguous() -> bool:
+    return _env_flag("AUTO_APPROVE_AMBIGUOUS", True)
+
+
+def _parse_date(value: Optional[str]) -> Optional["datetime"]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:10]).replace(tzinfo=LONDON)
+    except ValueError:
+        return None
+
+
+def _today_london() -> "datetime":
+    return datetime.now(LONDON).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def required_licence_category(payload_kg: Optional[int]) -> str:
+    """Minimum licence category for the registered vehicle, from the
+    sign-up payload (a payload above a 3.5t van's ~1.6t implies a heavier
+    rigid): <=2500kg -> B, <=4500kg -> C1, above -> C."""
+    if payload_kg is None:
+        return "B"
+    if payload_kg <= 2500:
+        return "B"
+    if payload_kg <= 4500:
+        return "C1"
+    return "C"
+
+
+_CATEGORY_RANK = {"B": 1, "C1": 2, "C": 3, "D1": 2, "D": 3}
+
+
+def _category_satisfied(held: list[str], required: str) -> bool:
+    need = _CATEGORY_RANK.get(required, 1)
+    return any(_CATEGORY_RANK.get(str(c).strip().upper(), 0) >= need for c in held)
+
+
+def evaluate_operator(store: Any, driver_id: str) -> dict[str, Any]:
+    """Run every automated check over one operator's file. Pure/read-only:
+    returns {checks, blockers, ambiguities} where blockers are hard-fail
+    reasons and ambiguities are approve-and-log items."""
+    driver = store.get_driver(driver_id)
+    if driver is None:
+        return {"checks": [], "blockers": ["driver record not found"], "ambiguities": []}
+    checks: list[dict[str, Any]] = []
+    blockers: list[str] = []
+    ambiguities: list[str] = []
+    today = _today_london()
+    docs = store.list_driver_documents(driver_id)
+    doc_types = {d["doc_type"] for d in docs}
+
+    def record(name: str, result: str, detail: str, values: Optional[dict[str, Any]] = None) -> None:
+        checks.append({"name": name, "result": result, "detail": detail,
+                       "values": values or {}})
+
+    # -- licence document present -------------------------------------------
+    if "driving_licence" in doc_types:
+        record("licence_document", "pass", "driving licence document on file")
+    else:
+        record("licence_document", "fail", "no driving licence document uploaded")
+        blockers.append("No driving licence uploaded — upload a photo of the front of your licence.")
+
+    # -- licence categories vs registered vehicle ---------------------------
+    vehicles = [v for v in driver.get("vehicles") or [] if v.get("is_active", True)]
+    payload = max((v.get("max_payload_kg") or 0) for v in vehicles) if vehicles else None
+    required = required_licence_category(payload)
+    held = [str(c).upper() for c in driver.get("licence_categories") or []]
+    if "driving_licence" in doc_types:
+        if _category_satisfied(held, required):
+            record("licence_categories", "pass",
+                   f"categories on file {held} cover the required {required}",
+                   {"held": held, "required": required, "max_payload_kg": payload})
+        else:
+            record("licence_categories", "ambiguous",
+                   f"categories on file {held} do not directly evidence the required "
+                   f"{required} for a vehicle with max payload {payload} kg",
+                   {"held": held, "required": required, "max_payload_kg": payload})
+            ambiguities.append(
+                f"Licence categories on file ({', '.join(held) or 'none recorded'}) do not "
+                f"directly evidence category {required} for the registered vehicle.")
+
+    # -- licence expiry -------------------------------------------------------
+    licence_expiry = _parse_date(driver.get("licence_expiry"))
+    if licence_expiry is None:
+        record("licence_expiry", "ambiguous", "no licence expiry date on file")
+        ambiguities.append("No licence expiry date recorded at sign-up.")
+    elif licence_expiry < today:
+        record("licence_expiry", "fail",
+               f"licence expired on {driver.get('licence_expiry')}")
+        blockers.append(
+            f"Your driving licence expired on {driver.get('licence_expiry')} — "
+            "upload your renewed licence.")
+    else:
+        record("licence_expiry", "pass",
+               f"licence in date until {driver.get('licence_expiry')}")
+
+    # -- insurance document present -------------------------------------------
+    if "insurance_certificate" in doc_types:
+        record("insurance_document", "pass", "insurance certificate on file")
+    else:
+        record("insurance_document", "fail", "no insurance certificate uploaded")
+        blockers.append("No insurance certificate uploaded — upload your hire-and-reward insurance certificate.")
+
+    # -- insurance expiry (structured, from the registered vehicle) -----------
+    insurance_expiry_raw = None
+    for v in vehicles:
+        if v.get("insurance_expiry"):
+            insurance_expiry_raw = v["insurance_expiry"]
+            break
+    insurance_expiry = _parse_date(insurance_expiry_raw)
+    if "insurance_certificate" in doc_types:
+        if insurance_expiry is None:
+            record("insurance_expiry", "ambiguous", "no insurance expiry date on file")
+            ambiguities.append("No insurance expiry date recorded at sign-up.")
+        elif insurance_expiry < today:
+            record("insurance_expiry", "fail",
+                   f"insurance expired on {insurance_expiry_raw}")
+            blockers.append(
+                f"Your insurance expired on {insurance_expiry_raw} — upload the renewed certificate.")
+        else:
+            record("insurance_expiry", "pass",
+                   f"insurance in date until {insurance_expiry_raw}")
+
+    # -- insurance wording: policyholder / recovery / hire-and-reward --------
+    if "insurance_certificate" in doc_types:
+        insurance_docs = [d for d in docs if d["doc_type"] == "insurance_certificate"]
+        text = ""
+        for d in insurance_docs:
+            text += " " + extract_document_text(store, d)
+        text = text.strip()
+        if not text:
+            record("insurance_wording", "ambiguous",
+                   "insurance document text could not be extracted (image upload or "
+                   "scanned PDF) — wording checks ran on structured sign-up data only")
+            ambiguities.append(
+                "Insurance wording could not be machine-read from the upload "
+                "(no PDF text layer); approved on structured data under the full-auto policy.")
+        else:
+            lowered = text.lower()
+            name = (driver.get("name") or "").strip()
+            name_tokens = [t for t in re.split(r"\s+", name.lower()) if len(t) > 2]
+            if name_tokens and all(t in lowered for t in name_tokens):
+                record("insurance_name_match", "pass",
+                       "operator name appears in the insurance document text",
+                       {"operator_name": name})
+            else:
+                record("insurance_name_match", "ambiguous",
+                       "operator name not found in the insurance document text — cover "
+                       "may be held under a company policy with the operator as a named driver",
+                       {"operator_name": name})
+                ambiguities.append(
+                    "Operator name not matched in the insurance text — possible "
+                    "named-driver-under-company-policy arrangement.")
+            if re.search(r"recover|breakdown", lowered):
+                record("insurance_recovery_wording", "pass",
+                       "recovery/breakdown business wording found in the insurance text",
+                       {"matched": "recovery/breakdown"})
+            else:
+                record("insurance_recovery_wording", "ambiguous",
+                       "no recovery/breakdown business wording found in the insurance text")
+                ambiguities.append(
+                    "No recovery/breakdown business wording found in the insurance text.")
+            exclusion = re.search(
+                r"exclud[a-z]*[^.]{0,160}hire (?:and|or) reward|hire (?:and|or) reward[^.]{0,120}exclud",
+                lowered)
+            positive = re.search(
+                r"(?:cover|insured|use)[^.]{0,80}hire (?:and|or) reward", lowered)
+            if exclusion:
+                record("insurance_hire_reward", "ambiguous",
+                       "hire-and-reward exclusion wording found alongside the policy wording",
+                       {"excerpt": exclusion.group(0)[:200]})
+                ambiguities.append(
+                    "Insurance text contains hire-and-reward exclusion wording: "
+                    f"“{exclusion.group(0)[:160]}”.")
+            elif positive or "hire and reward" in lowered or "hire or reward" in lowered:
+                record("insurance_hire_reward", "pass",
+                       "hire-and-reward wording found in the insurance text")
+            else:
+                record("insurance_hire_reward", "ambiguous",
+                       "no explicit hire-and-reward wording found in the insurance text")
+                ambiguities.append(
+                    "No explicit hire-and-reward carriage wording found in the insurance text.")
+    return {"checks": checks, "blockers": blockers, "ambiguities": ambiguities}
+
+
+def _driver_reference(store: Any, driver_id: str) -> Optional[str]:
+    signups, _ = store.list_operator_signups(limit=500)
+    for s in signups:
+        if s.get("driver_id") == driver_id:
+            return s.get("reference")
+    return None
+
+
+def _notify(store: Any, driver_id: str, kind: str, message: str) -> None:
+    try:
+        store.notify_operator({
+            "id": _new_id(), "driver_id": driver_id, "kind": kind,
+            "message": message, "created_at": _now_iso(), "read_at": None,
+        })
+    except Exception:
+        logger.exception("operator notification failed for %s", driver_id)
+
+
+def run_auto_verification(store: Any, driver_id: str, trigger: str = "upload") -> dict[str, Any]:
+    """Evaluate one operator and apply the full-auto policy. Approvals go
+    through store.update_driver — the same write the staff PATCH uses.
+    Every run writes a verification_checks audit row."""
+    driver = store.get_driver(driver_id)
+    reference = _driver_reference(store, driver_id)
+    result = evaluate_operator(store, driver_id)
+    blockers, ambiguities = result["blockers"], result["ambiguities"]
+    policy = {"auto_approve_ambiguous": auto_approve_ambiguous(), "trigger": trigger}
+    if blockers:
+        outcome = "hard_fail"
+    elif ambiguities and not auto_approve_ambiguous():
+        outcome = "review"
+    else:
+        outcome = "approved"
+    if outcome == "approved" and driver and driver.get("verification_status") != "approved":
+        store.update_driver(driver_id, {"verification_status": "approved"}, {})
+        checked_on = datetime.now(LONDON).strftime("%d %B %Y")
+        note = (f"You were checked and approved on {checked_on}. "
+                "Keep your licence and insurance in date — approval suspends "
+                "automatically while any document is expired or unchecked.")
+        if ambiguities:
+            note += (" Note: your file had points we could not fully evidence "
+                     "automatically; they are recorded on your verification log.")
+        _notify(store, driver_id, "approved", note)
+    elif outcome == "hard_fail":
+        missing = " ".join(blockers)
+        _notify(store, driver_id, "documents_missing",
+                "Your Rescue Now approval is waiting on documents: " + missing +
+                " Upload them at /operator-documents with your reference "
+                f"{reference or ''}.".strip())
+    row = {
+        "id": _new_id(), "driver_id": driver_id, "reference": reference,
+        "trigger": trigger, "outcome": outcome,
+        "checks": result["checks"], "blockers": blockers,
+        "ambiguities": ambiguities, "policy": policy,
+        "created_at": _now_iso(),
+    }
+    try:
+        store.add_verification_check(row)
+    except Exception:
+        logger.exception("verification audit write failed for %s", driver_id)
+    return row
+
+
+def run_expiry_sweep(store: Any) -> dict[str, Any]:
+    """Daily sweep: an approved operator whose licence or insurance has
+    passed its expiry date is suspended automatically (terms §9), audited
+    and notified. MOT expiry alone notifies but does not suspend (MOT
+    evidence is optional; the operator is told to renew before dispatch)."""
+    today = _today_london()
+    suspended, notified = [], []
+    drivers, _ = store.list_drivers(verification_status="approved", limit=500)
+    for driver in drivers:
+        reasons = []
+        licence_expiry = _parse_date(driver.get("licence_expiry"))
+        if licence_expiry is not None and licence_expiry < today:
+            reasons.append(f"driving licence expired on {driver.get('licence_expiry')}")
+        insurance_expiry_raw = None
+        mot_expiry_raw = None
+        for v in driver.get("vehicles") or []:
+            if v.get("insurance_expiry") and insurance_expiry_raw is None:
+                insurance_expiry_raw = v["insurance_expiry"]
+            if v.get("mot_expiry") and mot_expiry_raw is None:
+                mot_expiry_raw = v["mot_expiry"]
+        insurance_expiry = _parse_date(insurance_expiry_raw)
+        if insurance_expiry is not None and insurance_expiry < today:
+            reasons.append(f"insurance expired on {insurance_expiry_raw}")
+        mot_expiry = _parse_date(mot_expiry_raw)
+        if mot_expiry is not None and mot_expiry < today and not reasons:
+            _notify(store, driver["id"], "mot_expired",
+                    f"Your vehicle MOT expired on {mot_expiry_raw}. Renew it and "
+                    "upload the new certificate before taking jobs.")
+            notified.append(driver["id"])
+        if reasons:
+            store.update_driver(driver["id"], {"verification_status": "suspended"}, {})
+            message = ("Your Rescue Now approval has been suspended automatically: "
+                       + "; ".join(reasons) +
+                       ". Upload the renewed document(s) at /operator-documents — "
+                       "approval is restored automatically once the new documents check out.")
+            _notify(store, driver["id"], "suspended", message)
+            try:
+                store.add_verification_check({
+                    "id": _new_id(), "driver_id": driver["id"],
+                    "reference": _driver_reference(store, driver["id"]),
+                    "trigger": "expiry_sweep", "outcome": "suspended",
+                    "checks": [{"name": "expiry_sweep", "result": "fail",
+                                "detail": "; ".join(reasons), "values": {}}],
+                    "blockers": reasons, "ambiguities": [],
+                    "policy": {"auto_approve_ambiguous": auto_approve_ambiguous()},
+                    "created_at": _now_iso(),
+                })
+            except Exception:
+                logger.exception("sweep audit write failed for %s", driver["id"])
+            suspended.append(driver["id"])
+    return {"suspended": suspended, "mot_notified": notified,
+            "checked": len(drivers)}
+
+
+# --------------------------------------------------------------------------
+# Automated dispatch (Phase 2)
+# --------------------------------------------------------------------------
+# Happy path needs no human: request -> quote (existing pricing) -> Stripe
+# hold (existing checkout, created automatically when Stripe is configured)
+# -> offer to the nearest approved + online operator whose vehicle fits ->
+# timeout/decline falls to the next nearest -> acceptance assigns the job
+# through the normal lifecycle. Exceptions (no operator, failed hold,
+# no-show) are written to the staff queue — they surface on the staff
+# health/exceptions view, never as a routine decision queue.
+
+_VEHICLE_FIT: dict[str, tuple[str, ...]] = {
+    "motorcycle": ("motorcycle_carrier", "trailer_4x4", "flatbed", "tilt_slide"),
+    "car": ("flatbed", "tilt_slide", "trailer_4x4", "spec_lift"),
+    "suv_4x4": ("flatbed", "tilt_slide", "trailer_4x4"),
+    "van": ("flatbed", "tilt_slide"),
+    "motorhome_large": ("flatbed", "tilt_slide"),
+}
+
+
+def _offer_timeout_seconds() -> int:
+    try:
+        return int(os.environ.get("DISPATCH_OFFER_TIMEOUT_SECONDS", "120"))
+    except ValueError:
+        return 120
+
+
+def _vehicle_fits(driver: dict[str, Any], vehicle_class: Optional[str]) -> bool:
+    allowed = _VEHICLE_FIT.get(vehicle_class or "car", ("flatbed", "tilt_slide"))
+    return any(v.get("vehicle_type") in allowed and v.get("is_active", True)
+               for v in driver.get("vehicles") or [])
+
+
+def dispatch_candidates(store: Any, job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Approved + online operators whose vehicle fits, nearest first.
+    Distance uses the live location feed when the operator is sharing,
+    then their profile/base coordinates; unknown distance sorts last."""
+    quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+    vehicle_class = (quote or {}).get("vehicle_class") or "car"
+    offered_ids = {o["driver_id"] for o in store.list_offers(job["id"])}
+    drivers, _ = store.list_drivers(verification_status="approved", is_online=True, limit=500)
+    signups, _ = store.list_operator_signups(limit=500)
+    ref_by_driver = {s.get("driver_id"): s.get("reference") for s in signups}
+    with _location_lock:
+        _prune_locations()
+        live = {k: dict(v) for k, v in _operator_locations.items()}
+    out = []
+    for driver in drivers:
+        if driver["id"] in offered_ids:
+            continue
+        if not _vehicle_fits(driver, vehicle_class):
+            continue
+        lat = lng = None
+        source = None
+        ref = ref_by_driver.get(driver["id"])
+        if ref and ref in live:
+            lat, lng, source = live[ref]["lat"], live[ref]["lng"], "live"
+        elif driver.get("current_lat") is not None:
+            lat, lng, source = driver["current_lat"], driver["current_lng"], "profile"
+        elif driver.get("base_lat") is not None:
+            lat, lng, source = driver["base_lat"], driver["base_lng"], "base"
+        distance = None
+        if lat is not None and job.get("pickup_lat") is not None:
+            distance = float(haversine_miles(lat, lng, job["pickup_lat"], job["pickup_lng"]))
+        out.append({"driver": driver, "reference": ref, "distance_miles": distance,
+                    "location_source": source})
+    out.sort(key=lambda c: (c["distance_miles"] is None,
+                            c["distance_miles"] if c["distance_miles"] is not None else 0.0))
+    return out
+
+
+def _enqueue_staff(store: Any, kind: str, reason: str, *,
+                   job_id: Optional[str] = None, driver_id: Optional[str] = None) -> None:
+    """Write an exception to the staff queue unless an identical open one
+    already exists (the queue is an exceptions view, not a to-do list)."""
+    for item in store.list_staff_queue(status="open"):
+        if (item.get("kind") == kind and item.get("job_id") == job_id
+                and item.get("driver_id") == driver_id):
+            return
+    try:
+        store.enqueue_staff_item({
+            "id": _new_id(), "kind": kind, "reason": reason,
+            "job_id": job_id, "driver_id": driver_id, "status": "open",
+            "created_at": _now_iso(), "resolved_at": None,
+        })
+    except Exception:
+        logger.exception("staff queue write failed (%s)", kind)
+
+
+def _create_offer(store: Any, job: dict[str, Any], candidate: dict[str, Any],
+                  rank: int) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    offer = {
+        "id": _new_id(), "job_id": job["id"], "driver_id": candidate["driver"]["id"],
+        "reference": candidate.get("reference"), "rank": rank, "status": "offered",
+        "distance_miles": candidate.get("distance_miles"),
+        "created_at": _now_iso(),
+        "expires_at": (now + timedelta(seconds=_offer_timeout_seconds())).isoformat(),
+        "responded_at": None,
+    }
+    store.create_offer(offer)
+    _notify(store, candidate["driver"]["id"], "job_offer",
+            f"New job offer {job.get('id', '')[:8]} — open the app or reply "
+            "through your driver dashboard to accept before it expires.")
+    return offer
+
+
+def start_dispatch(store: Any, job_id: str) -> Optional[dict[str, Any]]:
+    """Move a requested job into searching and make the first offer.
+    Returns the offer, or None when no operator is currently available
+    (job stays 'requested' and the exception is queued for staff)."""
+    job = store.get_job(job_id)
+    if job is None or job.get("status") not in ("requested", "searching"):
+        return None
+    active = [o for o in store.list_offers(job_id) if o["status"] == "offered"]
+    if active:
+        return active[0]
+    candidates = dispatch_candidates(store, job)
+    if not candidates:
+        _enqueue_staff(store, "no_operator",
+                       "Dispatch found no approved, online operator whose vehicle "
+                       f"fits job {job_id}.", job_id=job_id)
+        return None
+    if job["status"] == "requested":
+        store.update_job(job_id, {"status": "searching"})
+        store.add_event({
+            "id": _new_id(), "job_id": job_id, "actor_id": None,
+            "event_type": "status_change", "from_status": "requested",
+            "to_status": "searching", "lat": None, "lng": None,
+            "metadata": {"source": "auto_dispatch"}, "created_at": _now_iso(),
+        })
+        job = store.get_job(job_id) or job
+    return _create_offer(store, job, candidates[0], rank=1)
+
+
+def offer_next(store: Any, job_id: str) -> Optional[dict[str, Any]]:
+    """Offer the job to the next nearest candidate not already tried."""
+    job = store.get_job(job_id)
+    if job is None or job.get("status") != "searching":
+        return None
+    candidates = dispatch_candidates(store, job)
+    if not candidates:
+        _enqueue_staff(store, "no_operator",
+                       "All candidate operators declined or timed out for job "
+                       f"{job_id}; no further approved online operator available.",
+                       job_id=job_id)
+        return None
+    rank = len(store.list_offers(job_id)) + 1
+    return _create_offer(store, job, candidates[0], rank=rank)
+
+
+def respond_to_offer(store: Any, offer_id: str, accept: bool) -> dict[str, Any]:
+    offer = store.get_offer(offer_id)
+    if offer is None:
+        raise NotFoundError("offer not found")
+    if offer["status"] != "offered":
+        raise ConflictError(f"offer already {offer['status']}")
+    if _parse_date(offer.get("expires_at")) is not None and \
+            datetime.now(timezone.utc) > datetime.fromisoformat(offer["expires_at"]):
+        store.update_offer(offer_id, {"status": "expired", "responded_at": _now_iso()})
+        offer_next(store, offer["job_id"])
+        raise ConflictError("offer has expired")
+    now = _now_iso()
+    if not accept:
+        store.update_offer(offer_id, {"status": "declined", "responded_at": now})
+        offer_next(store, offer["job_id"])
+        return {"offer_id": offer_id, "accepted": False}
+    job = store.get_job(offer["job_id"])
+    if job is None or job.get("status") != "searching":
+        raise ConflictError("job is no longer searching")
+    store.update_offer(offer_id, {"status": "accepted", "responded_at": now})
+    for other in store.list_offers(offer["job_id"]):
+        if other["id"] != offer_id and other["status"] == "offered":
+            store.update_offer(other["id"], {"status": "withdrawn", "responded_at": now})
+    store.update_job(job["id"], {"status": "assigned", "driver_id": offer["driver_id"],
+                                 "assigned_at": now})
+    store.add_event({
+        "id": _new_id(), "job_id": job["id"], "actor_id": offer["driver_id"],
+        "event_type": "status_change", "from_status": "searching",
+        "to_status": "assigned", "lat": None, "lng": None,
+        "metadata": {"source": "auto_dispatch", "offer_id": offer_id},
+        "created_at": now,
+    })
+    return {"offer_id": offer_id, "accepted": True, "job_id": job["id"],
+            "driver_id": offer["driver_id"]}
+
+
+def run_dispatch_tick(store: Any) -> dict[str, Any]:
+    """One automation pass: expire stale offers and fall to the next
+    operator, retry dispatch for waiting requests, and raise exceptions
+    (no-show, failed payment hold) to the staff queue."""
+    now_utc = datetime.now(timezone.utc)
+    expired = 0
+    for job in store.all_jobs():
+        if job.get("status") == "searching":
+            for offer in store.list_offers(job["id"]):
+                if offer["status"] != "offered":
+                    continue
+                expires = offer.get("expires_at")
+                if expires and datetime.fromisoformat(expires) < now_utc:
+                    store.update_offer(offer["id"], {"status": "expired",
+                                                     "responded_at": _now_iso()})
+                    expired += 1
+                    offer_next(store, job["id"])
+        elif job.get("status") == "requested" and _env_flag("RESCUENOW_AUTO_DISPATCH", True):
+            start_dispatch(store, job["id"])
+        elif job.get("status") == "en_route_pickup":
+            try:
+                noshow_minutes = int(os.environ.get("DISPATCH_NOSHOW_MINUTES", "45"))
+            except ValueError:
+                noshow_minutes = 45
+            updated = job.get("updated_at") or job.get("created_at")
+            try:
+                updated_dt = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+                if updated_dt.tzinfo is None:
+                    updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                updated_dt = None
+            if updated_dt and (now_utc - updated_dt) > timedelta(minutes=noshow_minutes):
+                _enqueue_staff(store, "operator_no_show",
+                               f"Operator has been en route to pickup for over "
+                               f"{noshow_minutes} minutes on job {job['id']} with no "
+                               "progress recorded.", job_id=job["id"],
+                               driver_id=job.get("driver_id"))
+    for payment in store.all_payments():
+        if payment.get("status") == "failed":
+            _enqueue_staff(store, "payment_hold_failed",
+                           f"Stripe payment hold failed for job {payment['job_id']} "
+                           f"(payment {payment['id']}).", job_id=payment["job_id"])
+    return {"expired_offers": expired}
+
+
+# --------------------------------------------------------------------------
+# In-platform assistant (deterministic by default; LLM when keyed)
+# --------------------------------------------------------------------------
+# Mode 2 (default, no key): intent matching over the user's OWN records.
+# Mode 1: AI_CHAT_API_KEY set -> Google Gemini generateContent (same
+# provider family as the photo-describe integration) answers free-form
+# questions grounded in a context payload built ONLY from the caller's own
+# records + public platform facts. Any LLM failure falls back to mode 2.
+
+_LEGAL_KEYWORDS = ("solicitor", "court", "sue ", "suing", "legal action",
+                   "lawyer", "injured", "injury", "personal injury")
+_COMPLAINT_KEYWORDS = ("complaint", "complain", "dispute", "formal claim",
+                       "make a claim", "damaged", "damage to my")
+
+
+def _legal_deadline(kind: str, received: "datetime") -> str:
+    """Housekeeping clocks for the legal log: DSAR one month, complaint
+    final response eight weeks; claims/disputes are diarised at +28 days
+    for a first substantive reply unless staff set their own date."""
+    if kind == "dsar":
+        month = received.month + 1
+        year = received.year + (1 if month > 12 else 0)
+        month = month if month <= 12 else month - 12
+        day = min(received.day, [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28,
+                                 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1])
+        return received.replace(year=year, month=month, day=day).date().isoformat()
+    if kind == "complaint":
+        return (received + timedelta(weeks=8)).date().isoformat()
+    return (received + timedelta(days=28)).date().isoformat()
+
+
+def open_legal_record(store: Any, *, kind: str, title: str, details: str,
+                      name: Optional[str], reference: Optional[str],
+                      escalate: bool = False) -> dict[str, Any]:
+    """Record a complaint/claim/DSAR/dispute in the legal log and flag it
+    on the staff exceptions view. Routine housekeeping stays in-platform;
+    only `escalate` items are marked as needing Mario or a solicitor."""
+    now = datetime.now(LONDON)
+    entry = {
+        "id": _new_id(), "kind": kind, "title": title[:200], "details": details[:4000],
+        "raised_by": name, "reference": reference, "status": "open",
+        "received_at": now.isoformat(),
+        "deadline": _legal_deadline(kind, now),
+        "escalate_to_mario": bool(escalate), "notes": "",
+        "created_at": _now_iso(), "updated_at": _now_iso(),
+    }
+    store.add_legal_entry(entry)
+    _enqueue_staff(store, "legal",
+                   f"New {kind} recorded in the legal log: {title} "
+                   f"(deadline {entry['deadline']})"
+                   + (" — flagged for Mario/solicitor." if escalate else "."),
+                   driver_id=None)
+    return entry
+
+
+def _chat_context(store: Any, account: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Everything the assistant may use, scoped strictly to the caller."""
+    ctx: dict[str, Any] = {"role": (account or {}).get("role", "guest"),
+                           "account": account}
+    if account and account.get("role") == "driver" and account.get("user_id"):
+        driver = store.get_driver(account["user_id"])
+        ctx["driver"] = driver
+        ctx["reference"] = _driver_reference(store, account["user_id"])
+        if driver:
+            ctx["evaluation"] = evaluate_operator(store, driver["id"])
+            checks = store.list_verification_checks(driver_id=driver["id"], limit=1)
+            ctx["last_check"] = checks[0] if checks else None
+            jobs, _ = store.list_jobs(driver_id=driver["id"], limit=100)
+            ctx["driver_jobs"] = jobs
+    if account and account.get("role") == "customer" and account.get("user_id"):
+        jobs, _ = store.list_jobs(customer_id=account["user_id"], limit=100)
+        ctx["customer_jobs"] = jobs
+    return ctx
+
+
+def _driver_blocker_reply(ctx: dict[str, Any]) -> str:
+    driver = ctx.get("driver")
+    if not driver:
+        return ("I can't find a driver record linked to your account yet. "
+                "If you signed up as an operator, use the driver account claim "
+                "on the login page with your reference and registered mobile.")
+    status = driver.get("verification_status")
+    if status == "approved":
+        return ("You are checked and approved — there is nothing blocking you. "
+                "Keep your documents in date; approval suspends automatically "
+                "if a document expires.")
+    evaluation = ctx.get("evaluation") or {"blockers": [], "ambiguities": []}
+    blockers = evaluation.get("blockers") or []
+    if blockers:
+        return ("Your approval is waiting on documents. Exactly what is missing: "
+                + " ".join(blockers)
+                + f" Upload at /operator-documents with your reference {ctx.get('reference') or ''}.".strip())
+    return (f"Your verification status is {status}. Your licence and insurance are "
+            "on file and being checked automatically — if anything is missing you "
+            "will get a notification here and on your driver dashboard.")
+
+
+def _driver_expiry_reply(ctx: dict[str, Any]) -> str:
+    driver = ctx.get("driver")
+    if not driver:
+        return "I can't find a driver record linked to your account yet."
+    today = _today_london()
+    lines = []
+    for label, raw in (("Driving licence", driver.get("licence_expiry")),):
+        parsed = _parse_date(raw)
+        if parsed:
+            days = (parsed - today).days
+            lines.append(f"{label}: expires {raw} ({days} days left).")
+    for v in driver.get("vehicles") or []:
+        for label, key in (("Insurance", "insurance_expiry"), ("MOT", "mot_expiry")):
+            parsed = _parse_date(v.get(key))
+            if parsed:
+                days = (parsed - today).days
+                lines.append(f"{label} ({v.get('registration')}): expires {v[key]} ({days} days left).")
+    if not lines:
+        return "No expiry dates are recorded on your file yet — they come from your sign-up and documents."
+    soon = [ln for ln in lines if "(-" in ln or "(0 days" in ln or "(1 days" in ln or "(2 days" in ln]
+    return " ".join(lines) + (" Renew anything expired straight away — approval suspends automatically on expiry."
+                              if soon else " Anything under 30 days is worth renewing now.")
+
+
+def _driver_earnings_reply(store: Any, ctx: dict[str, Any]) -> str:
+    driver = ctx.get("driver")
+    if not driver:
+        return "I can't find a driver record linked to your account yet."
+    job_ids = {j["id"] for j in ctx.get("driver_jobs") or []}
+    captured = [p for p in store.all_payments()
+                if p.get("job_id") in job_ids and p.get("status") in ("captured", "partially_refunded")]
+    total = sum(int(p.get("driver_payout_pence") or 0) for p in captured)
+    completed = sum(1 for j in ctx.get("driver_jobs") or [] if j.get("status") == "completed")
+    return (f"You have {completed} completed job(s) on your record. Captured earnings "
+            f"so far: {gbp(total)} — that is your 75% operator share of captured job "
+            "payments, paid out weekly. Jobs still in progress are not included until "
+            "their payment is captured.")
+
+
+def _customer_job_reply(store: Any, ctx: dict[str, Any]) -> str:
+    jobs = ctx.get("customer_jobs") or []
+    if not jobs:
+        return ("You have no rescue bookings on this account yet. You can request "
+                "one any time at /request-rescue — you don't need an account to book.")
+    job = jobs[0]
+    quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+    price = gbp(int(quote["total_pence"])) if quote else "not priced yet"
+    text = (f"Your most recent booking is {job['pickup_location']} → "
+            f"{job['dropoff_location']}, status: {job['status']}, price {price}.")
+    if job.get("driver_id"):
+        driver = store.get_driver(job["driver_id"])
+        if driver:
+            first = (driver.get("name") or "Your operator").split(" ")[0]
+            text += (f" {first} is your assigned operator. For your safety we only "
+                     "share your operator's first name here; dispatch confirms the "
+                     "vehicle and ETA directly.")
+    return text
+
+
+def chat_handle(store: Any, ctx: dict[str, Any], message: str,
+                actions: Optional[dict[str, Any]] = None) -> dict[str, str]:
+    """Deterministic assistant. Returns {reply, intent}. `actions` carries
+    the create_app closures (patch_job / find_job_by_reference) so actions
+    the chat completes go through the same business logic as the API."""
+    actions = actions or {}
+    text = (message or "").strip()
+    lowered = text.lower()
+    role = ctx.get("role", "guest")
+    account = ctx.get("account") or {}
+
+    # 1) Legal threats / safety incidents -> legal log + exception flag.
+    if any(k in lowered for k in _LEGAL_KEYWORDS):
+        entry = open_legal_record(
+            store, kind="claim", title="Raised in platform chat",
+            details=text, name=account.get("name"),
+            reference=ctx.get("reference"), escalate=True)
+        return {"intent": "legal_intake",
+                "reply": ("Thank you — I have recorded this in our legal log "
+                          f"(reference {entry['id'][:8]}) and flagged it for review. "
+                          "I can't comment on liability or legal positions here; the "
+                          "platform's process is that claims are handled from the "
+                          "record, and someone will respond in writing. If anyone is "
+                          "in immediate danger, call 999 first.")}
+
+    # 2) Complaints / disputes -> legal log (routine housekeeping).
+    if any(k in lowered for k in _COMPLAINT_KEYWORDS):
+        entry = open_legal_record(
+            store, kind="complaint" if "complain" in lowered else "dispute",
+            title="Raised in platform chat", details=text,
+            name=account.get("name"), reference=ctx.get("reference"))
+        return {"intent": "legal_intake",
+                "reply": ("Thank you — I have opened a record in our complaints log "
+                          f"(reference {entry['id'][:8]}, logged {entry['received_at'][:10]}, "
+                          f"response deadline {entry['deadline']}). Your contract for the "
+                          "recovery itself is with the operator who attended; Rescue Now "
+                          "is the booking platform and will review what happened on our "
+                          "side from the job record and reply in writing.")}
+
+    # 3) Fees from live pricing data.
+    if "fee" in lowered or "cancel" in lowered or "attendance" in lowered:
+        tariff = "planned" if "planned" in lowered else "emergency"
+        fees = TARIFFS[tariff]
+        base = (f"On the {tariff} tariff: cancellation fee {gbp(int(fees['cancellation_fee_pence']))} "
+                f"once your operator is on the way; attendance fee {gbp(int(fees['attendance_fee_pence']))} "
+                "if the operator attends but the job can't proceed because the vehicle "
+                "differs materially from its description. Before an operator is en route, "
+                "cancelling is free.")
+        ref_match = re.search(r"RNJ-[A-Z0-9]{4,}", text.upper())
+        if "cancel" in lowered and ref_match and role == "customer":
+            finder = actions.get("find_job_by_reference")
+            patcher = actions.get("patch_job")
+            found = finder(ref_match.group(0)) if finder else None
+            own_ids = {j["id"] for j in ctx.get("customer_jobs") or []}
+            if not found:
+                return {"intent": "cancel_job",
+                        "reply": base + " I couldn't find that booking reference on your account."}
+            job, _meta = found
+            if job["id"] not in own_ids:
+                return {"intent": "cancel_job",
+                        "reply": base + " That booking isn't on your account, so I can't act on it here."}
+            if "confirm" not in lowered:
+                return {"intent": "cancel_job",
+                        "reply": base + (f" If you want me to cancel booking {ref_match.group(0)} "
+                                          "(status " + job["status"] + "), reply with the reference "
+                                          "and the word 'confirm' and I will cancel it under those fee rules.")}
+            if patcher:
+                try:
+                    view = patcher(job["id"], {"status": "cancelled", "cancelled_by": "customer-chat"})
+                    fee = view.get("cancellation_fee_pence") or 0
+                    return {"intent": "cancel_job",
+                            "reply": (f"Booking {ref_match.group(0)} is cancelled. "
+                                      + (f"A cancellation fee of {gbp(int(fee))} applies under the fee rules."
+                                         if fee else "No cancellation fee applies."))}
+                except Exception as exc:  # HTTPException from the API logic
+                    detail = getattr(exc, "detail", "that cancellation isn't possible from the job's current status")
+                    return {"intent": "cancel_job", "reply": f"I couldn't cancel that booking: {detail}"}
+        return {"intent": "fees", "reply": base}
+
+    # 4) Driver intents.
+    if role == "driver":
+        if "upload" in lowered or "document" in lowered and "link" in lowered:
+            ref = ctx.get("reference") or "your reference"
+            return {"intent": "upload_link",
+                    "reply": (f"Upload your documents here: /operator-documents?ref={ref} — "
+                              "use the mobile number you registered with. Licence front and "
+                              "your hire-and-reward insurance certificate are what's needed; "
+                              "MOT is optional.")}
+        if "approv" in lowered or "missing" in lowered or "block" in lowered or "why" in lowered:
+            return {"intent": "driver_blockers", "reply": _driver_blocker_reply(ctx)}
+        if "expir" in lowered:
+            return {"intent": "driver_expiry", "reply": _driver_expiry_reply(ctx)}
+        if "earn" in lowered or "paid" in lowered or "payout" in lowered or "money" in lowered:
+            return {"intent": "driver_earnings", "reply": _driver_earnings_reply(store, ctx)}
+        if "online" in lowered or "location" in lowered:
+            ref = ctx.get("reference") or "RN-XXXXXX"
+            return {"intent": "driver_online",
+                    "reply": (f"To go online: open /app on your phone, scroll to 'Operator: "
+                              f"share my live location', enter your reference {ref} and tap "
+                              "Start sharing. Keep sharing on while you want jobs — dispatch "
+                              "matches the nearest approved, online operator, and customers "
+                              "only ever see an approximate ~1km area.")}
+
+    # 5) Customer intents.
+    if role == "customer":
+        if "where" in lowered or "status" in lowered or "my job" in lowered or "booking" in lowered:
+            return {"intent": "customer_job", "reply": _customer_job_reply(store, ctx)}
+        if "price" in lowered or "cost" in lowered or "how much" in lowered or "quote" in lowered:
+            return {"intent": "pricing",
+                    "reply": ("Prices are fixed before dispatch: emergency from "
+                              f"{gbp(int(TARIFFS['emergency']['min_fare_pence']))} minimum, planned from "
+                              f"{gbp(int(TARIFFS['planned']['min_fare_pence']))} minimum, first 5 miles "
+                              "included, then a per-mile rate by vehicle class. Get an exact price "
+                              "for your vehicle at /request-rescue.")}
+
+    # 6) Staff summary.
+    if role == "staff" and ("summar" in lowered or "exception" in lowered or "health" in lowered):
+        open_items = store.list_staff_queue(status="open")
+        by_kind: dict[str, int] = {}
+        for item in open_items:
+            by_kind[item.get("kind") or "?"] = by_kind.get(item.get("kind") or "?", 0) + 1
+        legal_open = [e for e in store.list_legal_entries() if e.get("status") in ("open", "in_progress")]
+        return {"intent": "staff_summary",
+                "reply": (f"{len(open_items)} open exception(s): "
+                          + (", ".join(f"{k} × {v}" for k, v in sorted(by_kind.items())) or "none")
+                          + f". Legal log: {len(legal_open)} open item(s). "
+                          "Routine approvals, dispatch and suspensions are automated and "
+                          "never wait here — this view is exceptions only.")}
+
+    # 7) Fallback menu.
+    if role == "driver":
+        menu = ("I can help with: why you're not approved yet and exactly what's missing, "
+                "what's expiring, how to go online, your earnings, and your document "
+                "upload link. Ask me any of those.")
+    elif role == "customer":
+        menu = ("I can help with: your booking status, prices, cancellation and "
+                "attendance fees, and raising a complaint or dispute. Ask me any of those.")
+    elif role == "staff":
+        menu = "I can summarise the exceptions view and the legal log — try 'summary'."
+    else:
+        menu = ("I can help with prices, cancellation and attendance fees, and how "
+                "Rescue Now works. For your own bookings, log in and ask me there.")
+    return {"intent": "fallback", "reply": menu}
+
+
+def llm_chat_reply(store: Any, ctx: dict[str, Any], message: str) -> Optional[str]:
+    """Mode 1: Gemini answer grounded ONLY in the caller's own context.
+    Returns None on any failure so the caller falls back to mode 2."""
+    api_key = os.environ.get("AI_CHAT_API_KEY", "").strip()
+    if not api_key:
+        return None
+    model = (os.environ.get("AI_CHAT_MODEL") or os.environ.get("GEMINI_MODEL")
+             or "gemini-2.0-flash")
+    safe_ctx = {
+        "role": ctx.get("role"),
+        "driver": ({k: ctx["driver"].get(k) for k in
+                    ("name", "verification_status", "licence_expiry", "is_online", "vehicles")}
+                   if ctx.get("driver") else None),
+        "evaluation_blockers": (ctx.get("evaluation") or {}).get("blockers"),
+        "customer_jobs": [{k: j.get(k) for k in
+                           ("status", "pickup_location", "dropoff_location", "created_at")}
+                          for j in (ctx.get("customer_jobs") or [])][:5],
+        "tariffs": {name: {k: v for k, v in t.items() if k.endswith("_pence")}
+                    for name, t in TARIFFS.items()},
+    }
+    prompt = (
+        "You are the Rescue Now in-platform assistant. Answer using ONLY the "
+        "context JSON below (the caller's own records and public platform "
+        "facts). Never invent data, never say 'verified' or 'guaranteed' — "
+        "the platform wording is 'checked and approved'. Explain the "
+        "platform's own processes only; give no legal advice. Context: "
+        + json.dumps(safe_ctx, default=str)
+        + "\n\nUser: " + message)
+    try:
+        import httpx
+        resp = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            params={"key": api_key},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=20.0)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts).strip()
+        return text or None
+    except Exception:
+        logger.exception("AI chat LLM call failed; falling back to deterministic mode")
+        return None
+
+
+CHAT_PANEL_HTML = """
+<div class="card" id="rn-chat">
+  <h2 style="margin-top:0">Rescue Now assistant</h2>
+  <div id="rn-chat-log" style="max-height:260px;overflow:auto;font-size:14px"></div>
+  <label for="rn-chat-input">Ask about your bookings, documents, fees or earnings</label>
+  <input id="rn-chat-input" autocomplete="off" placeholder="Type your question…">
+  <button type="button" id="rn-chat-send">Send</button>
+  <div class="hint">Answers come from your own Rescue Now records. Anything legal or a
+  formal claim is logged for the team — the assistant can't give legal advice.</div>
+</div>
+<script>
+(function(){
+  const log=document.getElementById('rn-chat-log'), input=document.getElementById('rn-chat-input');
+  function add(who,text){const d=document.createElement('div');
+    d.style.margin='8px 0'; d.innerHTML='<strong></strong> <span></span>';
+    d.querySelector('strong').textContent=who; d.querySelector('span').textContent=text;
+    log.appendChild(d); log.scrollTop=log.scrollHeight;}
+  async function send(){
+    const msg=input.value.trim(); if(!msg) return; input.value='';
+    add('You', msg);
+    try{
+      const r=await fetch('/chat/message',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({message:msg})});
+      const d=await r.json().catch(()=>({}));
+      add('Assistant', d.reply||'Sorry — I could not answer that just now.');
+    }catch(e){ add('Assistant','Sorry — I could not answer that just now.'); }
+  }
+  document.getElementById('rn-chat-send').addEventListener('click',send);
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();send();}});
+})();
+</script>
+"""
 
 
 # --------------------------------------------------------------------------
@@ -1434,6 +2718,125 @@ class SupabaseStore:
     def count_drivers(self, *, verification_status=None, is_online=None) -> int:
         _, total = self.list_drivers(verification_status=verification_status, is_online=is_online, limit=0)
         return total
+
+    # -- accounts (Phase 1 portals) -----------------------------------------
+    def create_account(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("accounts", row)
+
+    def find_account_by_email(self, email: str) -> Optional[dict[str, Any]]:
+        for row in self._rows("accounts"):
+            if (row.get("email") or "").lower() == email.strip().lower():
+                return row
+        return None
+
+    def find_account_by_user_id(self, user_id: str) -> Optional[dict[str, Any]]:
+        return self._row("accounts", user_id=user_id)
+
+    def get_account(self, account_id: str) -> Optional[dict[str, Any]]:
+        return self._row("accounts", id=account_id)
+
+    def update_account(self, account_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        fields = dict(fields)
+        fields["updated_at"] = _now_iso()
+        return self._update("accounts", "id", account_id, fields)
+
+    def find_user_by_email(self, email: str, role: Optional[str] = None) -> Optional[dict[str, Any]]:
+        for row in self._rows("users"):
+            if (row.get("email") or "").lower() != email.strip().lower():
+                continue
+            if role and row.get("role") != role:
+                continue
+            return row
+        return None
+
+    def find_customer_by_phone(self, phone: str) -> Optional[dict[str, Any]]:
+        target = _normalise_phone(phone)
+        for row in self._rows("users", role="customer"):
+            if _normalise_phone(row.get("phone") or "") == target:
+                return row
+        return None
+
+    # -- automation records (Phase 2) ---------------------------------------
+    def add_verification_check(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("verification_checks", row)
+
+    def list_verification_checks(self, *, driver_id: Optional[str] = None,
+                                 limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._rows("verification_checks", **({"driver_id": driver_id} if driver_id else {}))
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        return rows[:limit]
+
+    def create_offer(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("dispatch_offers", row)
+
+    def get_offer(self, offer_id: str) -> Optional[dict[str, Any]]:
+        return self._row("dispatch_offers", id=offer_id)
+
+    def list_offers(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self._rows("dispatch_offers", job_id=job_id)
+        rows.sort(key=lambda r: r.get("created_at") or "")
+        return rows
+
+    def update_offer(self, offer_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return self._update("dispatch_offers", "id", offer_id, fields)
+
+    def enqueue_staff_item(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("staff_queue", row)
+
+    def list_staff_queue(self, *, status: Optional[str] = None) -> list[dict[str, Any]]:
+        rows = self._rows("staff_queue", **({"status": status} if status else {}))
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        return rows
+
+    def resolve_staff_item(self, item_id: str) -> Optional[dict[str, Any]]:
+        return self._update("staff_queue", "id", item_id,
+                            {"status": "resolved", "resolved_at": _now_iso()})
+
+    def notify_operator(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("operator_notifications", row)
+
+    def list_notifications(self, driver_id: str, *, unread_only: bool = False) -> list[dict[str, Any]]:
+        rows = self._rows("operator_notifications", driver_id=driver_id)
+        if unread_only:
+            rows = [r for r in rows if not r.get("read_at")]
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        return rows
+
+    def mark_notifications_read(self, driver_id: str) -> None:
+        for row in self.list_notifications(driver_id, unread_only=True):
+            self._update("operator_notifications", "id", row["id"], {"read_at": _now_iso()})
+
+    def add_legal_entry(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("legal_log", row)
+
+    def get_legal_entry(self, entry_id: str) -> Optional[dict[str, Any]]:
+        return self._row("legal_log", id=entry_id)
+
+    def list_legal_entries(self) -> list[dict[str, Any]]:
+        rows = self._rows("legal_log")
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        return rows
+
+    def update_legal_entry(self, entry_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        fields = dict(fields)
+        fields["updated_at"] = _now_iso()
+        return self._update("legal_log", "id", entry_id, fields)
+
+    def add_chat_message(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._insert("chat_transcripts", row)
+
+    def list_chat_messages(self, *, account_id: Optional[str] = None,
+                           limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._rows("chat_transcripts", **({"account_id": account_id} if account_id else {}))
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        return rows[:limit]
+
+    def read_document_bytes(self, path: str) -> Optional[bytes]:
+        try:
+            return self.client.storage.from_("driver-documents").download(path)
+        except Exception:
+            logger.exception("document download failed for %s", path)
+            return None
 
 
 def build_store(db_path: Optional[str] = None) -> Any:
@@ -1758,10 +3161,902 @@ LOGO_SVG = """<svg class="rn-logo" width="44" height="44" viewBox="0 0 64 64" ro
 
 FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e344d"/><stop offset="1" stop-color="#0f2a44"/></linearGradient><linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb400"/><stop offset="1" stop-color="#e8590c"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="14" fill="url(#b)"/><path d="M32 7c-8.8 0-15 6.4-15 14.6C17 32.4 32 50 32 50s15-17.6 15-28.4C47 13.4 40.8 7 32 7z" fill="url(#p)"/><circle cx="32" cy="22.5" r="9.5" fill="#0f2a44"/><path d="M27.5 28.5V17h9.5v5.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M37 22.5a4.2 4.2 0 1 1-4.2 4.2" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/><path d="M9 55.5Q32 49.5 55 55.5" fill="none" stroke="#ffb400" stroke-width="2.6" stroke-linecap="round"/><path d="M21 55.8h4M30 54.9h4M39 55.8h4" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>"""
 
+
+# PWA icons (same motif as the app icons; embedded so no static files).
+ICON_192_WEBP_B64 = (
+    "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"
+    "6u/l/wGRGqEIK8jGaQAAAABJRU5ErkJggg=="
+)
+ICON_512_WEBP_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAACXBIWXMAAC4jAAAuIwF4pT92AAAgAElEQVR4nOxdB3xUVfaeZFIg"
+    "obckUwKEQCBtMiUJCSQBUqcmWLCsva1YsDcsgNKL9KKoNBUrYndt6+7q7rqubV3dov4tq65lLZBCyiTf/3fuey8JiBrITN6bmXP3"
+    "d3YAYTJz73nnfOc75ep0vHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9evAK7onS6"
+    "edFCjj9e3ynz5D8TQn+HhfeAdYB1INg6INuceYfYoy47xIsXr6NYUTrdQQ8TCS9evHiF2pKAAoMDXrwOu6K6Ho5fQM1JuYlJuZVj"
+    "k/Nq8lOtnnKzw+0z2FxnGPLcV5is7iUmu/M2k821w2hz7TZaPXtMNvdjqfm+J1Pza59i4T1gHWAdOFodMDt8j5us7r0Gm+tBo911"
+    "t9Hmustkd6415blvNNhcF5itzhNMNne12eYuSbJUZyWmFY3S6XRk034ZGDBjwCuC1i8pfdTwjAqDMddVaLB6TkixOucbbJ4dqQ7f"
+    "M6kO31/NDt8nJrvnQGp+LUYX1ElSOFPIGPlV+bUkx7DwHrAOsA70UgcOb1+U3yu2yOzwdpjtnm9NDt97qQ7f7812zx6Dzb3OZHVe"
+    "ZLZ7qox5VZbBlrIhvQ6GePEKmdWl1D9aIyZWpyRbXaXGPPclJrtnu9lR+2Kqw/tvs93TMrqguyMnoYesFqMdPqQ6vEh1eDpkaRdi"
+    "9/hZeA9YB1gH+kgHJLvTaYe8JBid7xNgoLvtIpCQml8Hs92zL9Xhe8tk9zxutLmWGe3u4wgUmEyT+/8kIOAUKK+QzOFLUf5BKyWz"
+    "ItVod7mNVvcCs937VKrD936q3dd2UBRfUIdU4eQ9HeIhO+iBEw9Z58PGwnvAOsA6oCEdkG2TsFvdbRf9GSTmsht7UDCTQMH+VLv3"
+    "NbPdfY/J5rzQ4HAVj8wsG9BlS5V1eJvKi5dG1o8VNMVuTzDl1eSb7N6LTXb3Y6l2z6fd0bHk7L0QD4jysHRD0yy8B6wDrANhpAMK"
+    "OFBsHVIdtQexBakOb4vZ7n3TZPfcbnR4jk2yVI/pia3lxUuF1dl+14lWCb0m2ZwzTHbPapNAtt4Dnbmy/FqFupceAkGhqf5QsvAe"
+    "sA6wDqgHChS2QAp+RLpTCZDMDs8XJrvnUaPNfZ5hYvmEg+0vZLaVawZ49ekipSPlkxY5fcrlm+yuxWa7941Uh9evFMek5neL8B1e"
+    "dvhsaNnZsg6wDvycDnRjCChoGl04s4Psqdnm/Z/J5nnUaHGeOyrHnfYzwRgvXoFeP1YwQ65zgsnmuSrV7nnN7PD6pdxWp9OXlZjp"
+    "fDb4bPBZB1gHesEQCHaAwMAYBQw4vF+ZbJ5dBmu1b2haxeDDsAK8eAViHTRlTzc8wzfQYK3xUtGK2e79dgwVtRTUdRzi9Nng8R6w"
+    "DrAOsA4EPl0gpQokMCClVW3edww2103J1opJ3Qw3pwd49WLRiMt5XY4/Oa9mpMnquths976lKF9qvqjWp1YYdvps7NnYsw6wDvSd"
+    "DnTWDYwuqOsge2xyeH6gwCzJUj1Np9PFyJacgQCvo6f6TdaqdKPNvdBk937YrXKfc/ps7NnYsw6wDmhBB5Q26XyfGFyUmu9tMdnc"
+    "zxpsrllJuZWJsilnIMCr51R/cl5Npsnm3mx2+L4hpSKU2VWtqgGlZ+E9YB1gHWAd+BErMNrhE4xAakEdTHbv6wZ7zekHzxbgC4t4"
+    "da2DkOHIzKp0k9Wz2uzwfi+hyVrZ8XMFPxsbdjisA6wDIaEDSnpATFCto9//1ZRXfZJudFk/yewTCOBiwUheByHBoWJKn3uF2e75"
+    "n+T4fZLj59Y99R9mFt4D1gHWgaNPD1CdAEbn18Fk9fzJmFdznE5XJtUIdF6nziuCVtehD88oHmi0uC9NdXg/OyjiZ8fPBoedDusA"
+    "60B4AQFRx1ULo93z9ChrdZHsEDgtECErSq7s1+mO1+lTLFV1Zrv7dam4Tzh+P1P9GnhYWXgPWAdYB4IGBLztcgtho9nq3kh3tMj+"
+    "gXwDswFhujoPNym3MtvocO815/vaKUdktnvahbDRYaPDOsA6wDoQ1jpAdt5s9/jNDrL/x8Dk8H6RYnVf1FkfwFcSh9VSrpUkx5+Y"
+    "bHNdabb7vqWDNzu85Pj9QiFYeA9YB1gHWAciSQc6yP6LtG/hTBgcnt8mZ9Xky36D2YAwWJ2HaLBWFxltnpfpoKnAT474OzSghCy8"
+    "B6wDrAOsA2rpgF1igKURw7X7U/Kct3SOF2Y2ICRX5zxoivoNVtcic35tIzl/KeL3sONng8sGl3WAdYB1AAcBgXxfeyqlBeyeN1Jy"
+    "a6ZK7oQ7BUJo0WUQUqHfqJyKHKPd/ZJE9/s68/wsvAesA6wDrAOsA+Yf7YFHSgvQVcT5tQ0pec65uszMOMm38NXD2l5Khb9OF2XK"
+    "c55jtnv/J2gdjvrZ2LGxYx1gHWAdOIK0QKpgA2bSNMGnjJMqxgvPwikBbVP+KXbPCIPNfS8hOCru4KifH3o2/KwDrAOsA0fLBowu"
+    "PAZGu/e/yWKAEC1OCWiyyn94doXDZPe8TTkcyfFzrp8NHxs+1gHWAdaB3hUJpubXUkqgI9nqXNKVEuAJgprJ9ydbXKcYHb7vUgsU"
+    "yp8r/PmhZ8PPOsA6wDoQoE4Bh1ekBIw2z6Om8TOMkg/i+wRUWjL6Sq+JT7E4V5gddR2pjtoOs41aOujAWHgPWAdYB1gHWAcCpgMd"
+    "ZpvHP7rgGBitng9GWpxTuoEAcacMrz7x/ZLzH5Q5eZjJ5nlYVPnbxVCfDlZ2NnisA6wDrAOsA0HTARsND6qDyeH7PsnqPKGbT2IQ"
+    "EPzV2d8/1mTzvCIof5vHz86fH3g2+qwDrAOsA30GAhw+ai9vNViqr5IjUwYBfeL8M2cUmGyeD+mKR7PNRc6fcjQsvAesA6wDrAOs"
+    "A32kA27RZUbXDBsszrU6nT1WdlR8oVCwnH9yTqXT5PB9I6oybW52/vyws8FnHWAdYB1QSwc6RKtgwUyYbO5dKSn2BMlfcYdAwJ1/"
+    "iqVmptnu25ea72Pnzw88G33WAdYB1gEt6EAHBaMEAoxW9yODLWVDGAQE2vnnVJ9kdvgaU/Mp/+Ju18Chs/AesA6wDrAOsA5ATglI"
+    "IMDuecYwsXw4g4DeL8n559WcbXL4mqV+THb+/MCx0WUdYB1gHdCgDtjc/tR8mhXg/t3IzLJk2Y9xTcBRR/65NWeb7b42qfpSFF2o"
+    "f8gsvAesA6wDrAOsA/bDgQCXuEzIaHX/ISmtchSDgKN1/nnOk00Ob4sc+bPzZ4PDBod1gHWAdSA0mICCOioMfC41xz2UQcAROn8T"
+    "Ffw5fA1M+2tAmVl4D1gHWAdYB3BUIMDufmx4RvFABgE9dP7JuVU1otqfBi1wzp8NDxse1gHWAdaBUNQBm1QYaLB5HtSNLusnOzqe"
+    "GPhTzj8pt7LQLPr8RasfV/urrcAsvAesA6wDrAM4+j0gEHAMpQNu68YCMAjoWtLQhJFZ08cZrZ4PR9OQHzsP+eGHjg0v6wDrAOtA"
+    "WOiAn+4PMOS55nUPeHnJLRLUN2myuf9Im8QT/lRXVhbeA9YB1gHWgcDpABWxd5gdPqRYnOcyCOieC8nMjDPY3A9JF/tw5M+Ghw0P"
+    "6wDrAOtAuOmAW7qt1uFrTM6ucDEIkGkQo821inIk7PzVVlAW3gPWAdYB1gFzsPbA5m5PddTC7PB+kWSZnhXBIED60gaL6wyiRTop"
+    "ElY+NkCsA6wDrAOsA2HdGVAHk83z8rD0gkGyQ4yKwGt9qwpMDt93ot3PxoN+VFdMFt4D1gHWAdYB9AUISC0UlwdtjbRxweKLjsqe"
+    "kWS0uv+WWsDX+vIDx0aXdYB1gHUg4nSgna61T8mtuTiCUgFSyx/dnUwDEjjvr7oSsvAesA6wDrAO2Pt6D9wdqQ4vTA7v/pG5FVO7"
+    "+8cwn/TnPJ+QD0/544eODW/vdCDVIcloh/sIpevfHs2/7/y3rMOsw6wDOOo9sLnb5XqANwZlVg0L43oACdmMyp6Ra7Z7/yeP+eWi"
+    "P3542ID2wMmTw/6xE3bDZPMixerFyNxaDM+pxTAhdRiWXYeh3WQISZYk9Hv6e6NyfRhl8WFEbq30d+T/Lv7uIf+e3k9671qMyKlF"
+    "ksUHg40u6fop8MDnys8264D5CMYFG63ujd19ZTgtgWhSUuwJRpvnd4R4mPrnh4MN5E85+4OdqdHuRVKeT3bwXQ59ZE4t0vLdsJRU"
+    "obRyOmo8pTj22GKcc4oDV5xrwc0XZ2Hd1eOx/aYxuP8WMx5abMIjS43Yu8KAx29NwTOrk/GbNcl4anUyHl1lwN5lRuxZbMQDC824"
+    "Z0EqbpubhuWXT8Tc2Tm48EwbfnVCITy1U1HuLEPh9ApMKnLCaPV2gQQCHgQQcmuRnCc6ew7LHPC58x6wDngO3QMxJMiQW3NiGNYD"
+    "SIgm2epaTMN+TDzshx+ACDWCpp9x+BTRUzRPDnSY7OTJoY7NdyF/WgVc3hJceKYVKy7PwD3zR+PpVcn4y5Zh+HBHIvY/HAM8pQOe"
+    "keU3OuBZHfCcLM8fhTwnv8ez8vvJ7936WBT+u7sf3rljMF5aPwp7lhhx27XjcMMF2Thp1mTMqJmGvJIqGKxeDO4GDkZafDAeAgq6"
+    "AwLTYfaHhfcgEnTARPfeOHww2b3/oZH4suMMByZAQjIjcqpLjHZvk4mKHuyeDuVhZ+E9iCQdMIvcuUzf2z3CKQ7NqROOkiL8iUU1"
+    "mF49DbNPt2HDNel4bLkBr24Zhv/e2w8dT8iO+DfdHDs556d1AP23xyXpeEyRKLQ/FgX/o0cv9O+V98NjXT9DgA3lczx/MEhoeTQa"
+    "/7czEb9bP0IwCfMuyhTMxOQZ5cLpD+4GbgjwKPtBQvuj9hmx8B6Y1NgDcX0w3RzovjdcagHEFzCZJvc32twvi7uRbW4/P2D8gEWi"
+    "wzc73EjK8wrHNzirDkarB0XlM3DSCZOx5NJJeHx5Cv5+12A0PaI/OIL/jexwZefe3alLDlp20opzDqLQz1AAAf3sdgUsyJ9DgIQn"
+    "ZFDS/fM/rcM398fj1c3DsGt+Kq75dS6c3hJMKq4RAIgAATEfVFfAYEB9vWXxqLUHHaZ8H0blVZ8kPOjxIZ0KkD58itV9jZmcv93d"
+    "zorFD1ekRfnk2MjBDc+tFfn6Y44pxqorMkSE/N2DcV2UPTnLZ2QH+phOOFXh5GVHH2znHliQ0AVSOoFBd9bgWR38T0ThH9sGitqE"
+    "q8/LxfSaMowrdMkFiLVI6sYOMDOgvl6zeIK/B5QKyK+lVNm/RkysTgnhVEBX1b/R7v3WzNQ/P0BhbESkfL7krIw2r3D2RHUTxV1W"
+    "PQ03zM7GEytS8NGuBODJbjl6+jVF04/qOp19J93enXIPZelMSdD3lEHBo/J/e6YL+BzYG403bx+CO28Yi5NnFSJnalUnOzAqz9cF"
+    "BjRw3iy8B6YgpwKM9tDuChD0v9HqfoSpf35Ywj3ap9cRFp+g9sfku1HtLsWiOZPw0rqRqN8TIxx+x7NyFEyOcG8U/HtlR/hY5Er7"
+    "Xl3XPiiAQN6nT3YliO6FX59mh7W0UmpXzKlDcndmQAM6wMJ7YArsHkg1cg5va5KlarrkTkMpFSDnLZJzq47loj9+OMI52qf2PBGh"
+    "WnworZqOW+Zk4i+bh4pCuM7CuMelCL9tL0X4XdGw2s5XK9JVtCiBgTYFEBBYoj18Rocv7u2HhxcbcfYpDkwqrpaKJnMFVcopAg08"
+    "EyzBYAHqYLC7X9TpdLGhVBQoPiTdcmS0ul83F9SKvAYrCD8k4eL46dfD5Wg0r7QSF55hxdMrk7GfIv1ndeigKPZxidJvE/n7g50c"
+    "S8/2QOyfDJo6wcDTOny4YwC2zE2DxzdVnAWBAWYF1H8+WDwB3gOpHsBgcZ4ZQgWBcs+/3X2FmXr+ufCPH4wwcfxUoU7RPlXy13hK"
+    "cMf1Y/H5Pf26ivgePziCFcIOv3d7IO/jj8DAb6R2wz9uGI4rz8tF9tQqkX6hNAx1WyhAjYX3IHR1wK0UBL6XmFY0KhRYAKnwL6c8"
+    "zWj3fiYNNnBzz7/qisRyVI5fHtJD0eXgrJkYV+DC2b9y4NmVSWjaK7fqPSHl89seiRL57E7HzxK0PRAg6xE5TUDths/o8OmuBGy4"
+    "Ol3MUBiZ6xODh+gMGQjwsx/S9s/mbqeCwBSr6+YQKAiUPlyKzbWK7jrmnn8NKBDLUTl+chzJVh8GZ89EztRqLLgoE+9sHdw5bY+i"
+    "U3JCSgEbizp7IFiBvVFSN8WzOjTsiRHjjI89pkgAN0rTMBBgOxDCdrCDAmmj3fPliEkV42VHG61Z5z88u2qiyeH9mtv+VFccliN1"
+    "/HLESIV9lFfOnVqFRXMm4uOdCZLTf0qHjr2S46dXdvoaZAUe7xpX/NzKUTjp+EKRumEgwPYgpAsCC+tgtLlWdfe1GlvShzLY3Ovo"
+    "w3L0rwHFYenxHhDVTz37lOOnlrOll0zEZ7v6S47/CR38e6K6HD+LZveg/REd2vZI50TpgfbHo/DbW0fiV7MKBSNAUxi5RoBtQ4jZ"
+    "xg4RUDvc31CA3d3famvoT05FjtHu+Z6jf9UVhuUIHD+1kpHjzyiqwS0XT8KXcmEfRZP+PdHwPxKNDqL6WUJqD9r2SOemAIHnVyah"
+    "rm6KmCdA0n1aIwvvgSkEWIAUq2tDd5+rreg/z7tFue1P9Q1j4T34GR2Qhsi4BTVM1P+cM634510D2fGHKRAQdQJP69D6aLQYLkTT"
+    "GemWQmIFRuczCGB76QkJFsDo8H5PgXZ3v6uNtr/MGZlmMfKXKv/5tj8NKAzLT+wBGXy6hY+EcsSvbhgmFZEJqp8j/rAHAs/osP/B"
+    "WGy6Oh25JVL7oAIK+blhu2HSOAtgsLpWd/e92gAAFtcieeQvD/1RW1FYfpbup8r+whnleOgWEzoelyrI28nxE2VMeX6WsN2D9j1R"
+    "8D8cLe4kIEbgkx0JuPSsPFH/QWkB0hGqEeBniO2ISbsdAZ8NtlSPkR2wqiBADCUYbq0wGG2eD7nvX3UFYfmZtr5hubUwOTyYe342"
+    "vr63n5Qbpla+h9nxRx4QiBbnLu4feFKH51eOQoWrTHR/KFcS8/PE9sSkxdsCC+qQYnNeJzzwPDVZAHk0YUqe8xJzPl/3q7pysPxo"
+    "D6Tb+TwYklMHX+0U/GntcNHLL66rpUhQA86IRb09INaHwADpRP1DMVh12QSkFboEWKRUEV9DzHbFpMnpgN73DBPLh3cPxNWJ/jOK"
+    "Bxrt3tfpQzH9r7ZysCh7QIV9ZMBpZj/9fuVlGWh+RC+iPXL8HPUz8OgEAtTi+XBXoeBbm4bA4y0RbIBy2RA/W2xbTFq7I8DqPqt7"
+    "IN63S/6ho/Kqa01c+KcBpWBR9kAx2FTcVVFThj/KUT9F+20PRQuDz8J7cKgOtD8cLfSDikEbH47BkjkTBZAcobAB/IyxnbFrpBgw"
+    "n4oB3S90qwHocxZA/ECD1X2vXPzHrX9qKwaLMNQ0yc9g9eKG87Px/QOxIuonw+5/mJ0eA59f1gHSFQKLBBr/sHoEyiqniTkRonXU"
+    "wc8Z2xmP2nvQYbJ7iZ1qGZVdXSS54z6tBZAr/7MqJpls3v9x65/qChHxIih/KvTLoRG+1XhySYoU9e+NQisZdIrwWHgPeqgDBBYF"
+    "G/CkDt/eF4eLT7eKKYJUIEh6xs8c2xzVWYCCmUhWpSVQrjxMsbqvEVf+cusfGwTVh/pI98LX1hbjwzsHCMNNjt/Pzp+dfi+AX+uD"
+    "cm3A4zpsvS4NY/LdnSkBBgFs90xq1wHYPe+PzCxL7ss0gPghKSn2BKPN+xcu/uOHQPUZ/jYvRlpqceP52Wh4KAagm/rIcD9MeV0W"
+    "3oPe6QCBSMEGPKXDn9cNQ1H5DNFVwnUBbPtMqu6Bu0N0BFhdp/ZhMaD0Q5Is1dNMts6Jf8orC+9B8HXAJgk5/xG5PowrcOL++WZ5"
+    "kl8UO38GPQEHPZQSIDaAdOzLu/vhlOMLRZEpjZM2KzrJzz7vgV2FYsA8z57uwXmQl0L/u1am5s+Eyer2KwaZhfegr3RA5Puza2Ev"
+    "rcSr64aJ6Eyi/DniZwAQPB0QIOBRHVr26HH9edlCB2nORKrdzfaP7R/6dg/cHWa7j/TvqxGTKsbLDjq6b3r/bZ43zY5aAgDtfPDs"
+    "+PtSByjnT/n+Kmcp/u/ORJGfbX0gGu3k/Fl4D4KsA5ReIkaAUk2brhyH5DyvEAYBbAdNfb4H7nazow4peTVn90EaQO79z6kpF/S/"
+    "9CGUVxbeg6DqgFmOtIZk1eH0Ewrwv91xIhpj589Ov6+Bn/9BCQhQSuDRRQaML3BiZK4Po5kJYD9g68M9sLr9NIXXYPXs7R6kB/fa"
+    "X6trNeUemP5nZe9L50/5Vsq7XnVWrnTX+yPs/JnxUA/8ULqJwCeBgFfXDkfu1EoMz5EuFOJggG2jqW/2QEkDfD08Z3pGdz8d6CUh"
+    "i6TcRKPN8xrRDkz/s5L3lfOnohe6v33B+ZnAXp3Ix4pKf45+eQ9U1gEBAh7X4e+bByF/WgWDALaL6Ns9kLoBkvOcpwUxDSChiqRc"
+    "V6HR5m022bwCffBhMwgIqvOXK6xpCMuqORmC8if61f9AFNofZOE90IYOtN4fLWoC/u+OAZhaPh3DsuuYCWDbiL5NA7juPihYDwYA"
+    "SLa4LhP0Pw3/4QPuY6QXmc5/lMWHDVekd/b3s/NX3+Gx/AQIeFSHT7cloKK6DEOza7kmQAN2JOzFSoWAdBmf592BQbwhUJn9/4S4"
+    "+pfb/9Q/+HCn/W10EYsPW65O66z0Z+fPzlfzIGCvDp/v7I+K6lIJBHBNgOr2JMylQ/l1ksU1XXLXgU0DiOh/VE55msHm+kxcRGBz"
+    "dRhtdNc6C+9BYHXAJMvQHB/WXJ4unH8bOX8NGHgW3oOegoBPt/VHSUWZ0ONUh4vtBPsKBG0PrK52U34tkizOBYEvBFSu/s2p9pkc"
+    "5Pzd7PxZmYOiyOT4RbV/di2WXzxBov2VyJ+F9yBEdKD1vmjgER0+uiMBk6fNwDAGAQyAbEEFAH4qBEyxeZ7r5rmjAlsAaKlZRCiD"
+    "0AY7QFboYOiA2e7CkGwfbpk9SeRT2+6Phv9+9Q06C+/BkepAC4GAvTr8a8sA2EorMCLXy0wA200EZw9c4orgFKv7P4MzysbIjjuw"
+    "7YApNvfTMgDw80EyAAi0DqTaXRiUVYsrz8wVhpMi/7b7pYp/Ft6DUNSBZgIBj+rw5oYhyJhcjVEWKm7ldAD7D3eQ9sCDlDxnZSDb"
+    "AQWNMMwyw2iwuj+UUgDMALACB9j5O1wYlF2LXx1XgOYH9BKNys5fdQfGEgAQsFsCAU8tTha6nmKlq4Q5gGAbGnAWQKoDyKu5NoB1"
+    "APLtf1nV07r9MK4BYAYgoM6fCqUqakrw9a544CGdyKES9c/CexAOOtAig4Btc8dgZK63s96F7QjvgTFQe2B1+QkAGCzOQI4FlvP/"
+    "ea45gv7n6J8f2gDT/pQbtZeW4/+2JgJ7dMJYqm2wWXgPAq0DojDwUR2WXpiBIVk+ofsMANieGgMHANpNDh8MNvffAzkPQLxBiqVm"
+    "B+f/WVkDabCIBk2xejDG4cSfVw+Trlll58/gI0zBR9t9UaKmhUDu7FOsot6F2wPZphoDtwcdRrsHKVZXU7K1wtE9gO+V86dqQqPN"
+    "/RK1GXABICtsoBSWiqGoPWrb3NGS879XD7+o+mfhPQhPHWjdrQcejMK398SJlJdoD2QmgJkQW+BAALEAKXmu2kAUAgoAMDSrxGyw"
+    "cQEg03UBLvrLqsU1Z+WIfmkyjH7K+7PwHoS5DhDQJRbg3Y2DRGdAUp500yXbF94DY4AKAVPyqq8LAAMgX/+bVVVssLrbqMWACwBZ"
+    "SXvt/O1U9FcLn3cKGnbHoP3+aLTt1oZxjiRpk0XtzxGxIGCvDg/MM2OkhS5W46JABkDugBUCplicuw9h8Y9iyfRBUq7zBJNDFABy"
+    "9T8DgF7S/m6MyvMid0olPrxtgFTxT9S/Boxy2Dj13RLVrEgLyb1dQn/WRnLI3z/o78m/V95D/P3dDBgCDgIe0WH++ZmiBZbrATi4"
+    "MvYeAAgGwGBzv6zT2WN7CQIkBiDF4pzPEwBZOQNV+EcRz8PzjcL4tdyjh5+if5Yj3gPhuMmhK479Xj06qNL8AR3woE6AK6KaO+UR"
+    "WfbI/+2BKEno7z58mL+zR/5z8Xd1ABWz3Rstzkz5uQK88dkd1R603RuN9vui0bg7Bl7PFNEKy0OC2M4ae5sCcHgJAHw0NLMiVXbk"
+    "0b3sAHBxBwArZsDy/mLS3x458mfncUQOo5UcMDn8e2Rn3915P6xD0916fHFHP/xzYyJ+v3QY7r3OgPWXjsbNv07HZadNxNmzcnD6"
+    "cbk4+RgLjq+14hifDSfOzMMpx1pwxnG5OP+kLMw9ewKWX5SGO6404fEFo/DmmkH4aEt/fLc9Du1Uxf6I/DNJaNjNbgkU0Oeiz8hn"
+    "2vM9oH0jgPXO+sFIL6hBstXDQ4LY1qK3nQAGq6sxJafK3j2QP+plsHqe4Q4ARqa9o/5dGJ7rQ2nFNPxvV5yIJtlZ9DzKJ+fafl/U"
+    "QVF9464Y/HPDAOydl4Qls8fhjONzMa2iABMLSzA8uxz9JlQibnw19OnViEqrgW4siVOStBrxZ+LPFRH/Tfqz6HE1iEmvRvyEKgyY"
+    "WAmzbTocpcWo89hwxekTsfVKM15ZPhSfbe0n0gidoOABHfxyKoHAiqjtYPllEPCIDluvHouh2cQCsK1hEODuJdPqQ4rFU9WbTgAp"
+    "b5BUmWiwef5KrQV8CRA/mEeljDY3DFYPzA43XlkxXDgKpv57Ru13UMQtR/gH7o7B22sHYfPlqTj3xGyUlhdiVO4M4eTJYZMTJ6fd"
+    "P6MKAydVYEhmBYZmkZRjWFa5AAXdZZgsh/tz+jf0b+k9BmdWIHFiJeLHV3UCCeXnjMsvhddlw41nj8dTN4/EZ7f3E+1uAqQ8SGAg"
+    "Spw1g1DVVrgAACAASURBVL1fBnq0X2fNcmAI1QNwayCDANtRpwE6KGWfnFdzem8AgDQBcELlWKPV/SndNMRTAFkpj/qSn+xaLL5g"
+    "ojTp7269yCWzHLwHbfdI0WD7bjnSf1iH77fH4qkFo3D5aRNRVl4onLNw9uSEx0uOnhy14sjJ0Q/Jkpx2IEUCE10gQQEHCRmV4vNE"
+    "pTkRN6EKY+1lOM5nxYZLR+PddQPRSo5NZgYIBHSCAZaD9qCVWIAHdPhkawIsUyswyuJlJoDtLXpTCEi1e71IAUj/KDmvJt9gdTVT"
+    "XoFbABkAHC31P6O6FPvujkXH7ijh6NgBSDn9Tqd4j1y8t0eH+p0xeGHRCFx+2iRYp0wRNLwuzSmibnL4SjRPTj/Qjv6IgUFWRSco"
+    "oF8nTJQAAcmI7HK4nA6smTMG/9yQKKbhERgggEMgsPUe6fuzLkh7QHtC57/jutFcEMi2Fke9B1aXn1L2NL33IDb/iJZMG4yyesqN"
+    "Ivpn58d7cOTUP70m53nw/OJRwvg33y1FgCzRaJajYYr2qbiO8vlLL0zD5LIi9JOdPtHuipPVgsPvCVMwXE45DJxUCf24akSNqxGp"
+    "Cio23HtTEn7YESt0gdIbonhQ3gcWqcgT90XhxGMKORXAPge9AgB2zxO9BgAGa7VP5P/5BkAGAEdJ/V92hkU4OTb0XY6fIj5RC7E7"
+    "Gi8tGY5Tj83FyJwZIo9POX3F6RPtrrZT740odQYEBqLSqhE7vgr2kmKsuDANn27p39mOyECgiw2iWoC31w3GuIIacVcG3xrIttd4"
+    "FADAYPe+2M2jRx0VABhpcZ4pAQAeAsSI9Eiof7fIYzpKy/H5Hf2B+3RovVvKc0eqEPvhJ6r/Iald7765Kaiudog8OkXJ5CSFwwxx"
+    "p39YZkCuUyBAI1Ia45xItU3DVWdMxD/WDRBOTzACd+uFRLSe7NILcLjy4gkYzAWBbHdtR30r4Gu6FHvCUbIAnTUAV8pTANvZAbIy"
+    "Hknuf0iOT+QzBfW/K3KNupTvliI7iv4fuiEZ0yoKETO+RrToKZFyMIr3tChDZXYjMaNSpDkoPXDJKZPwr/USEKB2x2alRiAChYBy"
+    "+71R2LcrFtMqyzAilwcEse9xH8EeyADA6v5HYvaMpN4BAJtzqTwDgAEAA4AeO3+65cztnoIWKvgjoxahhlwUdj0g5fifnD8KMyoL"
+    "EDu+WhT0Ke15ajtktYEAzRkgIJCcOwPXnjEBn9/eT7AklCYRNSMaOEu1WIBH5hlFES3PBuDgy9jzPeigrj2DzfPZyKyacbJDP+JO"
+    "AIUBuJ2HALHyHWnxH91w9sKiUVLUG2nRPzn+XZTnp1G7Ovxt9SD8aqZFUN8U8Ue64z9UhhwEBGqQnl+CLZemopGc4AM6sZeRmBYg"
+    "0IzdUZhVRwWBfG0wB2DuIwAAYhrgvpFZVZbuAf1RjAF27pTvAfDzATAQ6EnhH+UtzzrBDtyvQ+suySFGitD3bZEd1/7tsZh/Trpw"
+    "bjRAZ0hmaFTyqwkEaH/6T5BqIkpnFOK3i4ZL0wXvjZKApAbOuK+keaekR68sH34QuGY7zHtg7Nk44Kbk7ApHrwBAsqX6PgYArHA9"
+    "jfypajkt34k31wwRAICcodqGtK9ERP33RInvTY6rsLRIRLRU3EcgQG0HGyoiGJLscsGW0N5dddpEfHtXnMQG7NRHFKhUwOTFp+Zx"
+    "QSDbYRwJAEjJc7WOyqmY3CsAYMhz7mEAwADgSKL/K+iynwcjx/lTrl/kbO/XYf+OGFx9+kQkZFSJdj5lQI7aTjUUhfZuUGaFmHpo"
+    "nToFz98yXOgV0eORolsCANynw9/WDUIatwUy+2HrIQAQ49ddHSm5NVN7BQBS8pyPmfPrOAXAIKBH0T/1Lr+zbhCwOzIAQMsuov2l"
+    "KO21FYMxZfpkUdBGDozp/sDVB1DhJNUIUEqlkajx3VGCIm+LADaAWA/Sr8tOzxVzNfieAAYCxh4AAKPNgyRL9TTJnR/5fQASA2Dz"
+    "PMlFgKxwPYn+yThdeUZOJ1UrjHMYC31H/91RwhltnDNaUNdU3S+ifg1E0OEkVDQp2IC0GlRV5ePf6xMlPduhR+vO8NczAtR/WzuY"
+    "WQC2xejxHti9oEm+vbkQSGe0e55mAMAA4Jeif7rHPL2wBn9Xov8wBwDkeMjx79sWg9knZgrHNEAe5KO2swx3NoAKBEfbpuHJ+SM7"
+    "uwQiAgTcr8Plp+dyLQDbY/SoJsvhQ0qes5IBACtMn+T+r4qQ6L+ZnP/9OhGFlkwvFJS/cn1uT5wYyxHswWH2kEAA3ZVAFw+tvnCs"
+    "AJx+QZWHOQDYrcM7awcjvcDJI4LZpoMBACuBJqJ/g9WDsVT5v3qIFP3v0KONjHEYSsuOaOH8X1kyFOmOUhGN/lSFv3SFbhWG5Ugy"
+    "JKtS9Sg6FGVotrR/9KrsoUgJTJJSAhedlIkDO/VovycqzHVPKgi86BTuCFDb7hlDQJgB0MAhREL0P4T6/mfZZeevvqEMhhDFLCL/"
+    "+3R4aG6KuOqWBvv8lPMfll0lXuPHlSI6tRhR5iL0Ty/DwEl0MQ5LT/dgQMZ0xIyZAp15MmLGTEXihOlibwkIEENAzAt1CRzjseLb"
+    "O+KAe3XinMIZALy8dASMVjfNeue5ABqwgcZwBgAGu+dpagM0WF1+UjgW3oNDdYAu/Xl2YZKIjA9sl/Kx4SRELR+Qaf+tl5sE/Zw4"
+    "sfKw0/zIMQ3NqoR+zBQMyJiBQt/ZuHLhetx13+N45JmX8MxLf2Y5gj148oVXsPvRZ7Hq9ntx3PlzkTq5DtGjizuBgJISICZgenkB"
+    "vrwtXoAAOi+19SZYQkzH8XWTMSSnFia7i20y22Qcbg+MDADYWQfz4SDjM5Rm/rumSEVYGjCOwRAl8t8wZzTixlcJ6vlw1/QSRZ2Y"
+    "MV1E/TPPvRbP/f5VtLS0glfg1ieff4mlm3Yibcqx0I+eIvZcAQE0bbGwrAifbuovgYAwBKP0nQiI7rnBiGG5XhjtbOMYALgZALAS"
+    "qAMAxI1/V6cKB3lgmx6tO6LDRiid0byd5rHrsGr2GOjHSTf3Ha7Yj6LRfumlMOZ7cfeeZw5yWu0dHWjz++H3t7McxR5Ie+cXe9nR"
+    "0SFe//PFVzj5optEeoAYFwUERI+rhm3qFHy8IQG4Jzx10r8zCvV3xaCssgzDc73MAnCgB2YAWAn61PlT5DHS4oWttBzf3B6Pjl1R"
+    "aKGIa0f4iIi27tNh48WjJecvcs6HL1Lrl16GjGkn4O333hcOyt/eDn+7H7K/4hWg1S72tb3z99ct3SyBgO5MwLgaOEqK8fnm/sA9"
+    "UTiwLSa89HJbjNDLNRePx8DsWnH7Jts/ZkIMnAJgJegrQ0BGZ2BWLa49K1sYo+btYWZkt8eIyH/r5WbETZCcy+GcP+X8ifanyP+t"
+    "d/8tnFJbW1tnpMoreECAhNacebeKuoBhh4CAqdMn46vb4wEa1RxG+knfhdiNf6wdhPTCajGDg4q+GATwHhi4BoCVIOjRP439lX/9"
+    "hyUjhaMMJwOrRFgPXpcsCv5oAt1P9fgT/Uw5/7sfeabT+fPqm6UAgMamAyg9bjbi0ko6mYARcmFgTbVD0OX+nfqwYqjouxC7cfpx"
+    "+WIGB7MAbPcNzACwEvRV7n9org8u11S0UcsVGdYwkQN3SdHVy4uGYUROuaj2P1zBn5L3p2r/Y869VnJIHPX3+WrzSyDg+T+8hsSM"
+    "GSJNo5yP1B3gxJnH5qKDiui2yyAgXPR0tw57rqdiQB+MnAZgBsR2SKDGXQCsFMECADT3f/MlacIIkTEKC6NKkf/dUXh/zQCMc5SJ"
+    "Pv/Dtfp1F6L/n/3DX4QT6p6b5tV3S0m31J59tagHUFIBEkiTQMCNZ02QZgRQPYAGdK23QkCmfWc0vr09DgVlMzDCwh0BnAJxBwEA"
+    "2DxPmxy1MOS5/AYaPsES0XtAA0iSLB5MKKzG++sGCIcZDka1ZZse/h3R2HdnLEqmT0b0z0z4U6h/qvov9J2D1laJ9mcCQJ1FXQK0"
+    "djz4lBgWpKQBRI2GPH6ZLmnadZUxrAArPXf0fa4/MxsDM2thtrlUtw8sbs3sgdHOAED1Qwg3MdmkyX8n1xVIlf/b9GHh/Ju36YFd"
+    "UTjv+GyRO/455y8iy5xq6EyTcdWi9cL5cPSv3lJSLx98/BlS7B4MmDjjoLHLlMKhq4RH5szAX5cOBu4ODxAgGKt7dXhuQRKSLR7J"
+    "6GvARrC4NbEHDAA0cAjhCAAGZ9XizsvHSsNW7oxBK4GAEBb6DpT3X3/RGFE9/lM5/4MBQBWiU4uw9Z69B0WhvNRLATS3tMBSdYoY"
+    "uXzovQuUyolNr4Z1SjG+3tIPHdRTf5f6utcbEazV9mjs2xqLomnTMYJmAti0YSdY3KrvAQMADRxC2NH/eR6ML6jBv1YPBHbp0EyR"
+    "VCg7fyqmuluHPy8eKhzFwEkSZfxLAIAcTML4aXj02d8L50MDa3ipszq6AYHqUy49qBuguyhFgWcdlyvYnuYQBwAk9PwReL3m9BzR"
+    "lstpAPXtpEEjwgBAA4cQfvS/D8f5iuCnqmoNGMDeCEWASgQ1ubQIseOrRdFYT2+pI6qZ5tULAMAFgJpYvrOuRuzYg+sADmUCqL5j"
+    "++WmsGCwFPbqqfnJGGXxcApAA3bSoBFhAKCBQwgnoehiUFYttlw6LiyMZzMZz7t1uOxXE3uU9z9UBk6cgd/8jgGAlhZ1AvwcAKB5"
+    "DtTaacybhn+sGgjsjBJ6oLYu9iYN0L49Gt/dHodC6gag+wE4DaC6rTRoQBgAaOAQwon+T87zYIzDiTeXD5HofzKcRKOGoIjIaZcO"
+    "z84bif4Z0tWyVDHOACC8AUD3SYF1Lhs6tkej5U6JDWoNURFAdpcOF59kFQCd0wDq20uDBoQBgAYOIZzo/+E5XkyrKEUT5f3J8Nwl"
+    "Gc5QE/rcbduise/2WOSXFIlRv7/U788MQPgAgO6pgDsvNQsKvemOGNX18miFPjsxcruuSsXgbJ94VtW2Fyxu1feAAYAGDiFchKIK"
+    "6jW+9vRsqY3qzhA2mDL1f9OZE46K+ucUQOgDAEoFJGRUYay9DB+vSwC2R+GAzASEmgg2a6cO760ahPT8GlGoy+2A6ttMg8rCAEAD"
+    "hxAuQlHFsBwfHr7OKJxn09YYiToNMTlA0dKOKLy9bJBw/KLq/yicP9cAhDYA6OoKqMEFszIFhS5YAA3o6NFIqwxeqqpKMCyH2gGZ"
+    "BYh0MfIgIPUPIRyEioqowjhzchU+WjtAREvNd+hDFADoBQA4yZcn8sBHG/0zAAh9AKAAPwKBr9wyVETRBBBDU6+lOoD5Z0/CAJ4K"
+    "qLrNNGhAGABo4BDCKfr3uYrRphRNhaCIXOkuHZ64fpSY89+Tfn8GAOELAEQtQHY59Ok1cFfb4b8rGs2hqttbpbTWozcYMJI7AVS3"
+    "mQYNCAMADRxCuOT/KapYcHboUqXdDfv0GQViNvzRFP4xAxBeAECqBygX+vDwtckhq9+CAdgehQ/XDMCkyVXSTABuB4xoMXIKQP1D"
+    "CBcGYGiODw9ca5IM5O0xaKEUQAiJiJB26XD/VSnC2Pdk3C8DgMgAAAQEY8ZXY9qMQrTcEYPWO/RSiivERHzuO/WoqOQ6ALVtpiG8"
+    "AIAPhjyn32ClwhKWSNoDo9WFpDw30guq8c6KwcB2HQ5QAaAGDF5PpVk2jo23x2BK2WQx8S+UAACNuA0X0SIAUFgAfXo1dl+ZImoB"
+    "RJGrBnT3SISeS+zQ4fJf5WJQlg9mm1N1+8HiUs92270MAFgBe6dEov8/14Mp08vQsDUWbXdGh1x0JKL/nTrce4UB0QGg/rkIULvr"
+    "aAGAwgKUTCsUjjQUWQBi5qgO4K7Lx2AgA4CIt/1GBgCsBL0FQCabE0OyvThvllVE/81b1Td0RyKKESeDXlGRL6K8UAIAi9Ztg+eM"
+    "K3DCBTfg+PPnhrQce961ePu998X3am/v0BQAUFgAYocevS5JRNKhxgIoDMAfFw5Hqr0GKXkSg8dBUGTugZEBgPqHEOpCNGJipg9r"
+    "L0iXqNHbYtBCICBE5ABFRdt1ePbGEeiX0fvK/74GAM5TL4VuqAUxY6YgylwU0qIzFODZ378a1P3qDQAQ0wHTa1DntKGDOgI0oL9H"
+    "IvR52++Mxjcb+yFvajlG5FIhoPo2hMWlyh4wAGDl670SySmAPdcZQhQA6IG7onCyzyL6/o/ktj8tAIDjzp+LuLRSjLQ4MSynOqSF"
+    "9uy3f/yr+F7tGgQAnec6qRIvLxgq1btQwasG9Lin0kpyZzScNVPkgUBcBxCpfsDIDID6hxDKQvRhcp4b4/Kr8ebSIcC20DKIivP/"
+    "+7KBGCmm/lUe9dQ/tQDAMeddC/3oYgzrhUPTigzImI4XXtE2AFCmA845cZKUBgghfSdpJp3fpsOckyzyvQAMACLWftu5CFD1Qwj1"
+    "6J9oRNvUGfh2Yzz8VACoASPXUyG2goz4wrPSoevl1D8GAJEBAChFlJBRiXGOUnyxtp+g1ENO53fqsG52ukjdcSdABNtvOwMA1Q8h"
+    "lIWiB6IRPc5itN4RjZbb9SEjFAm1bY3GD5tiYZ9SLCb/BaL1jxmA8AYASi1AVHoN7rjYLLEAlPbSgE73RJq2SKD3kesMInXHNQCR"
+    "K0YGAOofQqgDAKIRLz85F7hLMoTkWENBGikS2qbDU3Np7G91QIv/FOEUQPgCACoGdFc74L8jWnVdPhIRDMBdOryxeAjS86tFCo87"
+    "ASJTjAwA1D+E0O8AqMWa2ekiqmjcEmIAYLsOF83KhC7NGXD6nwFA+DIAQ+QLgkZkl+O9ZQOAO6PQdJv6Ot0TOXCbXoCWr9b3Q96U"
+    "coxkFiBixcgAQP1DCHUGgCaK3X2FRIU2bIlF8+0xmhcqVGzbqsc36+ORWVgi2v/o/ncGAIHfg3AEAAoLQF0ja349RgDJxhDS/Zbb"
+    "Y9B0ux4lM8owPMfDhYARKsZAAIAUm+dpo0PMFPanWF1giYw9MMivyVYXnr0xSdDpwghSGkDj0rQlVlT/P35tUtDof2YAwh8AiDRA"
+    "lQOt5Fxvi8EBDeh2T4VYgFm+yRiS44XR5lTdnrC4+t6GMwBgxesNAKA7AMYVVOOtJUMlGjREAAABFYrarjhpYtDofwYA4Q0ApDRA"
+    "JZJzZ+CDlQPQcUc0DmyJCREAHCOe10tPsmBgto8BQIT6AQMDAPUPIVTFQC2AFg9yiivw3zUJaKe++hAwgBSlUcRWvykWxaWTETch"
+    "MBf/MACILADQeU3w+GrcfakxpBgwBQAvOzdDtAJSKk9te8Li6nsbzgCAFe9olYdow2G5HhRPmyYiipYtMRIA0Lg0bY4B7ojGm4sG"
+    "iyhuUBAcPzMAkQEAlKFAvz42W2LANseqrt89kYZNEgDYfuloJGYxAIhU8GFgAKD+IYQyAKD8oZdmAFCFsQYMW0+kkYzfNh02zR4N"
+    "fXpNwC7+YQAQmQxAvwlVsBZPwXcb4tF2m8yChcgzsPcaaRYAsXlq2xMWV5/vAQMAVrxeAYDB2V6cWpeP9q1y/jMEhKI0KgA879ic"
+    "oOb/SXgOQHgDgMEyg0RM0tuLBwtmiRgmzQMAegbu1OGFG0d1OQO2hREHQgzMAKh/CKEMAAZl+3DRCXnAHVE4EAKGj0BK62167NsY"
+    "h8KSoqBM/2MAEDkMQPcrgrfNMUl1ACGQBhAg+M4o/OWWYRjjqBHFvAwAIk8MDADUP4RQFSocGpDlw/WnZgN36NC0KRbNBAI0LE2b"
+    "YoDbo/HekoHi1j8a5hLIy38YAEQeAJDqAJyYMytTRNVEr2v/OYgVz8E/lw7ChMIqjGIAEJFiYACg/iGEMgCgAqLl52SEluG7IwoP"
+    "XZkiov9g9f8rwimA8AcAw+ROgKqKfEH/t2yOkdgwDcuBTTFov02Pz25NEF08IyxurgOIQDEwAFD/EEIZACRk1uK2C9ME9dmwUfsA"
+    "gD4jfdZF8u1/xAIwAAguCAp3ACBuB5xYiXRHKb5c0x9+KgTUOgDYHIPWLXr8sCEO9pLpXAgYoWJgAKD+IYQ6ANh26eiQAQCCAdga"
+    "hTNnUgFg4K//ZQZA+wCg7pxrEJtWEjAAoBQCDppUiddvGSKoda2nww7ITEXj5hgUlk0T7bx0K6DaNoXF1ad7wACAla7XNQA7L00V"
+    "t4s1bIhF86YYzQrRnq2bY7B/QyxKpxUiNogDgBThFID2AIDr9MsRM2YqRlqcGJpdGTAWgFJKuy8zCIDZSGBY489CyyZpJsaU6WUy"
+    "AOBhQJHmDwzMAKh/CKHeBribLgK6UwIAZFi0Kk0bY9C2RY//ru6HcfZSQdtyDUDkMQBnXbkIcWkl0KcWI35cqfi5w3LoPoijBwOU"
+    "SqKU0tKz0zrBsNr6/ksigMBmPaaXl2BoDgOASBQDAwD1DyHUBwE9dJUxZABAx23R+MeSASLyHxTkDgBmALQJABqaDuB3f34D81Zt"
+    "RaH3bPEzo1OLMGDiDAzLqToqIHBoJ0CoAIDmzXpUVU3lC4EiVAwMANQ/hFAVmh5GU8T2Xm0QbYBaN3pEy+L2KDw3dwQSJwWG+mUA"
+    "EHoMQPfV2tqG5/7wF5x3zVKYCnyISi1C4oRpGJZ9ZEBAXA2cXoPj3Fa0baEaAPX1vSfSslkPV80UBgCRasPtfB2w6ocQqkKDQ0Za"
+    "3Hjy2mRgqwwANsZoVujzUX52xxwT4sQAIAYAkQoA/P52+OX37+joEK8f/ee/WLD6TqRPPQ7RqcVIzJguUgM9HgY0oRqlZYXYvz5W"
+    "yq9rQOd/SVo3R2Omi68EjlgbbmcAoPohhKqEJAC4Q4c1544V97gH8w4ARbgIUJsAQFnk+v1+P9o7OiDjAHz59be4ec1dSJ1cJ1ID"
+    "lCb6pY4BApP9MqqQM3kqvlndD62b9aEDANwMACLWhtsZAKh+CKGfAkgJCQBQv14CAPNOGw/duODeAcAAQNsMwOEW/TwShRH4+LMv"
+    "cP51yzAgYwbi00pkNuDwaQEqJk2cWInR1mn4fFV/+AkAbFBf539JKAXgrinmFECk2nA7AwDVDyFUxWBzYmiuBw9faZQAwLpYHCCj"
+    "p1FpIACwVYdLZk0K+iVADABCDwB0BwL+bkDgxT++jsm15yDKXCQc/eFaB4klGDipUujUB0sS0b45Gk3r1df5X5LmTXpUV3MNQMTa"
+    "cDsDANUPIdS7AO6/3BQSAKCRAMBtUTi7LocZAI2KFgBAdyCgfIb6hiZcvXgDEtLLkDjh8LUBg+TXN28eDGyORqPGAUAzvW7Uo7xy"
+    "KobmeHkOQASKgQGA+ocQ8oOALkkV1Hp9KACALdE41ZfbJ2OASbgG4MgBwIt/1AYAUFZ3NmDvb36P1MI6MUnwUBAgpgFmVuDVeUOF"
+    "nmkZADTJAIDqFHgQUOSKgQGA+ocQ8ncBXJAmGACtAwCiZImaPdFjQRQDANWj/UMpdJrLQL/+y1vvaQoA0CIA0Ob3i1//84NPMGXm"
+    "eYgeXSzmBhwE+CZV4OUbh8kAIFbTAKBlox771tJdADP4LoAIFQMDAPUPIdRvA1x5zgTgNjkFQFGPRoUAQNtGPY5zWrkLQGsAIIsA"
+    "QLlwqO+9/5FwtO3tclm+hhZ1DND69vt9mDX7etEuKGYGKAzGxEq8cN0IKQWg4eehaZ30LHyxoj9yi8sxwuLh2wAjUAwMANQ/hFBP"
+    "Acw7PRPYotO2wZNfWzfocUyNjQGAZgFANf7xwceaBQC0lPkBrW1toksgKrWLCaBOgOeuGQlsjtL089C4Lgbtm6Lx/pKBmDi5UrTz"
+    "GjRgU1hcfboHDABY6XoFAAZm+3DpiRbNGzwFBPg36jHLlSemtvEcAO2JyKG/+XfNpQAOXQROlLqAi25cJeYFEAigToDfzR2ueQaA"
+    "Phs9s28uGIqx+dVIymMAEIm+wBAQBiDP87TR7kOKxelPyXOBJTL2wGh1YnCWF7/y5YtoQomytUx7dmyKxq88Fi4C1KCQA6VRvLff"
+    "s1c4ViXnrtVFAEABAb++dqn47EOzq/EnqgHQOACgdB2xdi9cNwrJ8vNs0IBNYXH16R4YbAwAWOl6AQCGZHtRWTEVBzbocWBdjKal"
+    "cW0ssCkaZ8hdADwHQFsyPLcaOkMBLpl3a+e4Xq0vaYJgB9ra/Jh1wY2iJuCNBcOBjdFC39TW+Z+ShjXUEqvD/ZeZxDNMzzI738jz"
+    "BQYGAOofQqiK0erCsBwP8qdOx741sWiWc4tNGpV6AgBbdPj1Mdk8CEiDQpfv9B8/DZOmn4T6xibhYJUIW8tLSVV8+/1+TDvu1/jr"
+    "XKLXY9GwVn2d/ynZLwOALbPTkDCpFiYGABEpBgYA6h9CqAoVDY3IdSO7qAKfLBuAtg16EfU0rdOm7F8TJ4zeNSdmMADQahogW0oD"
+    "7NrzTEikAQ4FAe//38f4akMqWtbq0LQ+XnWd/ympXxsHbInCLadPQmKmjwFApNpwG6cAVD+EUBXKGSZZ3Bhjr8GrNw0X9HrD2jjN"
+    "G70lZ4yDjosANSl06U78uFJYqk7Fvv0NIcMC0Opol8CK/8O9aFoTLeudNp8HkQ7bqMfsY60YlMUpgIi14TYGAKofQqiDgOE5Huy9"
+    "wiCqiuvXxKGJWAANCn02Ks7acl4qYsZXiytcg+3QeBLgke/Z8Jxq6EyTccm81ZJD9ftDDgS0/v5KNK3QoWldP9X1/qeEUnbuqmKu"
+    "AYhk+21jAKD6IYSyUO5QTAOcnSby6/tXaxcANBAA2BSNhy9LQf+MruEtDAC0yQToR0/Bxh0PCYcqruzVcFtg15KASkdrA5rvdaBp"
+    "FYGAeNV1v7tQ9N+8LgY/3BoPx9TpAsBTPY/atoTF1ed7wACAFa/XAGBApg83nZIFbIoSTla7ACAWHRv1ePXGoWLsrHJ5CwMAbRYE"
+    "0mvM6ClYtulu2a1KQ3iU2fz0P02uDokFaP/Pi930TzvPBT2j7Rv0+NeiQcgorMTIXHkGANvCiNsDQ6AYAIPdh2SL0089pSyRswcG"
+    "q1PkEE/xOuBXigA1Ko1rYtG2Xo+PlyQiOXc6BkyqDDoLEPOXQgAAIABJREFUwCmA3oEAOh8qCpx57rX4pzwhsDMd0NEFCCTxi6JB"
+    "ah+UAIKaIECeFvjCBWharq1UgEiFbYrCC9fSDABn5xwAtW0Ji6vP9yDF5sUoBgCsfEcPAFwYmuNBcVmZiCwOrJEcbZMGhT5Xy9oY"
+    "fLOiH/KKpqBfRhWGZjEACIUBQfrUYgzPqcK5Vy/Bi6/8Ff/77ge092BOAIEBVUYKyyCl44ePcOA2I5pu1UksgAaeg/23Ui2MDtsu"
+    "HCM6AGgGADvfyPQBKQwA1D+EUJYUuRVwYmElPlg4EP51ejSs1i4AoNeWtbGoq7IjOr066OOAmQEIHAgYOKkcUcZC9E8vg7nAB++Z"
+    "V+K8a5bigutXYPZ1y3HxTbdi0frteOip3+KDjz8Tw3mURfUDfV5DIKcC2l5dJLEAa/up/gyQNKyOAzZG4cZTspDAACCy7beNGQDV"
+    "DyGUpYs6dApKkQxLPRUCasDQHU7os1G3whWzJvXJLAAGAAHcz6xK0SFAaYHECdNFkaDOWNglhgLxGpdWIv7e9FkXYPGGHfjX/31y"
+    "MBDos44CmQVo+goH7hwnFQSujdcEEPav1+MkTz4GZXtFGk9tO8LiUsd+MwBg5eutEhGFSFTinReMATbpsH9VHJqIBdCg1BP9uTEK"
+    "t503uk9aARkABH5Ph8i3B9LcfXL0NEK4U3LoTKswcGI5YsdORZSpECMs1Tjjilvw1rv/lhxyR0ffpQUUFuDPi9C4TIemNf1U1f/G"
+    "1bFoXhODfbfGobB0mkjfURqPHXBk7kEKAwD1DyEsAECWD1edmAOsj0bDrdoFAPTZsF6P3107QtzdHkznzwBA/bQBAQICA1GmyQI4"
+    "XLlwHb77YX/f3TWg1ALs/xQHthjQtCoKTdQpo6L+d6zT42/zhiAtv0pcA8wFgJErKQwA1D+EUBeiEAdne+CsnIJmmn+uAUf/cxFQ"
+    "69oYfL40AWn2MnF/ezA7AZgB0IYQEKC2T0oRWKpOwSt//VsfggCJBWh54SI0LpVrAVRlwHR4+DIjR/8asJ3JKgsDAA0cQjgUAg7P"
+    "9SC7qFw4VnKwjRoGAPTasiYGtaIQsCaohYAMADRWQ5BbI2oECAwo9w0EvThQbgls/89LaKL6mNUEkuNUTYEtPWMCFwBqwHYmq227"
+    "mQFQ/xBCXYhCTJKZgJeuGSnSAPVUB3BrrCalfqVkBK8/KSPo1wIzANCeDBNpgRmIGTMFm3bu6QMmQK43aG/DgXsKpY6A1fGq6H7j"
+    "rbHwr9XjFJ+DCwA1YDuT1bbdDADUP4RwqQOglqLN56UBG6RCQDI2WhQCJ1gXjUcvTRazADgF0HPnScV3YkBPViWGZkuviqjt2I90"
+    "1DCxAPoxU7D9gSeDzwQodwT8eREalujQuLpfn+t9w62xOLA6Bt8uj4djynROAWjAbiarLAwANHAI4QIABmT5cP4xVnSsi0bDKvUd"
+    "/c8ZQkoB/GdxAsbaglsHEC4MADl4ipzpdUDGdNGLT7f29UsvReKEaZ2RNVXghw4IqBQFgnRGv3/1raCeUWca4Iu/oHFNAhpX6dF4"
+    "a5wqwPdP1w+H2ebEKC4ARKRLSmAYAPfTBrsXyZYavzRakiXS9oDo/6E5bkwpK8P+lRL933CrtkFA25oYzKqxIiqIdQChDgCGZJLj"
+    "r0JixnRRSZ8wfhqM+T5kzjgJRXXnIq/mNIwpmonBmZXQmScjPr1MRNfkXNV28D0R+m7xaaXIKj8ZX3/7veSrgzInQH5Pfwuatuei"
+    "cTmxAPF9qvPEyhE7d+fsMUgUVwDXqG43WJyq7kGKzcMAgJUwAIqU58RIiwtpjiq8ddMQtK/Ri1x7IzEBGhQCKdgQhTVnjmUA8DMR"
+    "Mr1GpRYLJ3/p/DV44vmX8ennX+FAcwta29rQ0tqKb7//AX/4y1ti6E6+5yzEjJmKhAnThHNV28H3RKgwkLoDLrphpfDRQZsRoNwP"
+    "8PzFaFgspwH6UOdF7cvaaMw5PhcDGACw3c9jAMBKEFAWoAaDsj245yIzsF4nnKzajv6njWEs/Gv0+NtNgzEiZwYGBulioFBlACiK"
+    "JydOFPl1Szbhv1//72ejY+VPm5tbse3+JzC+9HgBBIKZlgiUKOdOqY0/vf5O8OoB2tvES9s729CwVIfGW+P7VOebVsWK1FzptBLB"
+    "1kkTAFkieQ9SmAFQ/xDCRYhSpMji8lm5IteoZQZA1CisikXzrTFwVjigHx+cewFCEQDQ+1Buf2zxMXjxldc7HT99frptT9y0d4hQ"
+    "Fb1yCx+tL776Bu7Tr0A0fa4QYAJoTkCUuQizZt/Q+X2DVgfw9dtoWjsYjSuj0UjFsn0U/XesjcabNw7FGHsVRlmoe0d9m8HiVHUP"
+    "GACwEga8DqCkrBQNVAfQzdFqNg2wntIAY4KWBgg1AECRf//xZUibehze/fdH4v3J6fc0IibHSX+fFqUJZs2+PmRAgMIGKCODA88C"
+    "yKCitQFNt42V6gD6iAXYJ3Rdh+2zR2OAmP/P+X+2/U4GAKwEAUSTeVRZ7MJoezXeuGEoOtZEo35FHBpXxmpSGlbEom21Hu/eNAhJ"
+    "QUoDhBIAoAr/QZPKxfu88trbkq9qk2jrI11KX/0P++pRXHcu4tNKBLhQ28H/EgugMxVi7tLNB32HwK0uVuHA/VVopHbAVfF9ouv0"
+    "HGJNNC461sL5fw76wAwAK0FQ0wB3nT8GWKfDfg0DAAUEUMHiia7gdAOEEgCgKD06tRhLN+4U79v9Ot2jWX6ZCaC8ugAX8hwBtR39"
+    "TwkBFGptdLjOQFNzS3BSAXIaoOXZC9C4iABAv+Dr+ErK/8fgh+VxKCot4/w/234wAGAlCAoAMMgA4Nw6m4g46leo7+R/TgigUGX0"
+    "QxcnI25CVcBvBwwVAEAV/5T3t9achv0NjQFzfsp3nj13OaJSi0IiFTBwUjne+LuSBugISiFg65+XoGEhpQD691n0/8frRsBkrUGS"
+    "zNaxDeQ9SOEiQFaCgBaVWJ0YluuGbcp0fL2kH5pXxYgIRG1H/3PR0YGVMfh2aTzyJk9BfAaBgMgDAOSYqQhu5W33iPdU8vi9XUoe"
+    "/dU33xU/R7AAGnDyP7kP2VViL7fe++hBLEbAOwHeuh0NfcQACJC7Lgprz0pHArf/MfDJYwaAlSBYVaXyK9UCPHtFErAmCvuXx6GR"
+    "mACNCn0+rI3C0lPHQRfgNEAoAACi5Sn3Tznwd//1fwGNfJV3aWtrw9Rjfi0odi0PCRqeWw2doQBXLlwfJAAgvZ//nw+KmwEbqVMm"
+    "yPpNaa7WW/U4zlUg2nS5AJDtfzJ3AbASBLMOICHTi0WnZgjHqnUA0LA8Fq2rYvDRzYkYbZ0W0NHAoQAAhmYR/V8Gm/N0NLe0Bjz3"
+    "rRTTXXnLOjFwh4CG2o7+p4TGGRMTcvJFNwV8H6Q3lAHAR89208G4IOu2Hh/fPACTCiswIpfb/zj14WQAwEoQPABEEcaQHDdqKosF"
+    "va62g+8xC7AmGlccN0mwAIG6ITAUAIBEe0/B8bPnSj4qwD5PKSZcv+0BUWWvaQCQXSVuCXSeelknCxLQ/VAAwKe/R+PK/mhcHhNU"
+    "ACCxWzo8eLGRi/846MOPGFuuAWAmIBhpAEoBjLFX463rh6D91mjUL4tD4/JYzUr9slj4V+nx9tzBGBXAlsCQAABy1HvO1YuDUvim"
+    "1BPsfOhpMR1Qy+2A9Nlix07F9FkXdrZABpQFUIYBff5nNK5KROMyPRqJIQuaXscBq6Nx8bEWnv/Pth4MAFgJ+iwNQBeObDpnnKgD"
+    "2LcsHg3L4zQt+5fFA6v1mHNMpmgJHB6AWoDQAABVQQUASh79/seeR5yYB1CpeQAw44SL0CozF8EAAP7P/oiGlQloWBaDhuXBeTbq"
+    "l8ehaUUsvlncH46p00RxLhXpsg3kPUhmBoCVoC/uBZjlKhD59XoNOPhfBgBxaFsVg/duHITk3OkYEAAWIFQAAPX/n3bZzZKPCnAO"
+    "QKkBePz5l8VtgjQTQG1H/0vpEO+ZV3Z+/oDuhpIC+OQlNKzoL3L0wQIABLop+n/m8mRxUVf3Il0W3oNkTgGwEgTLEJChoYKjjIIK"
+    "fDB/IFpXxgg6Um0n3zOjqcc1syYGpBYgpGoAzr9e8lGBbn2Xv/ef3/i7PG1Qu62A0jTAyTjzioXyZw9SEeCHT6NhWaysd8EFADec"
+    "nCmKcvn6X7b3yVwDwErQ1yzAjvNHC0O0b2k8GggEaFjql8aheUUsPl2QiPH2UvSfWNmruQChAAAU2rvqV5d0+akAfj6FUfjym29h"
+    "cHgwIGOGZlkApQ1w3qqtAZ2HcGgbYNu794o5AA3L+wVHj0XNTZx45krK+PY/Zjychw/UuAiQAUEwAcDALC9O9TpEgR05V7UdfE+E"
+    "jCYBlo1nje71eOBQagO0u05HS2vg2wCV96JuAHEvgIZnAdBexKVNxQOPPx+cM1MmAb6+EfU366Q0QLB0+NZo/PbKUQexcuwIeQ+S"
+    "GQCwEvRlGmBiYQU+pDTAipiQAAEieloWh/1L41BaWoiYCUd/VXAoAACKxhMzpsNcWIvvftgXnDoA+btfMm+1oNi12ApIA5EGTizH"
+    "CEsNPvzks6Dsg8IAtP5hHuoXEABICCqInXdyJlf/s73HT9poZgAYDPRFGmBnCKUBhAFdEo+OlXr89vKRoiVQOIgwBgA0/35EbjXe"
+    "/XdgJwEeWgj48NMvIW6cNjsBlBkANadc2vm5A+z+Owssmp84Ew23UAogOAxAo6zDpUz/M+uRxwCAlUDtNIDHAf8KPeqXxKFhaWgI"
+    "GVCs0ncNBzoKFiAUAIACAvqPL8Njz/0hKFfhKpH0D/vrMXHaCUiYoL1uAJqHoDNPxvrtD8p7EOD8vwInOvxo2l4kLgNqWNYvOHq7"
+    "MhovXjFKXPzD9D/b/2RmAFgJ1EoDUAvS+PxK/PumQWhbEYP9IQICKF1xYFksvlrYH5bOi4LKwxIAiOp3Y2HXZUC9vAr4cEv5/jcs"
+    "3wKduUhTaQAlDZI6uQ6ff/lNkMYAy+934Fs0rjOiYXEUGmg+RlCAazTmnpDFl/+w3UfQGYBRee6nk+1eJFlq/IQ4WXgPuutAirgi"
+    "2IPbzxkrCpPIQIUaC/DMpaPEXADhLMIQACjTAM+4/Bbxnu2Bdn7d3vP9j/4Dg92LARO10w0gqv+Nhbh26abgnVXnDIDfoWFZfzQs"
+    "iUUDpcQCDFqblsXi20X9UFhSJsb/JlvZHrFPch52D5IZAPDD0RcAYGC2BzOrC9GyXC4EDCHZt1gCATedMOGIZwOEVAogvQy5Vafg"
+    "QHOL5K+CAAK6WIDbpGLA3GpNVP4nTJiOMUUz8Z//fh20797ZAfDaetTPJ/q/f9Ci/yfmpIjJfxTlsfPjPUhiAMBKoJYhSJbTAKl0"
+    "N8B1Q9G+XI/9i+PRQKmAEJD6bq8V0/IRPb66x/UAoQMApCuBqTjvb++9L/mrIHxexbF++/0+ATaklkB17wYQ6Q/zZGy++5GgnpNS"
+    "A9D8yMlSB8DS/gHXVXqusCIaFx+TK+h/qsFhAMC2P4kBACuBmoaADBEZpBWnTRARCkXVajv2IzWsbctj8I/rB2GstQz9J/asHiBU"
+    "AEBXEVwRNux4KDhDcOSlFBg+//JrUjGgzECoRv2bJuO4X18XvMhfemfp5cD3aNwwWioAJPo/wEC1eVksPpufiJyiGRiWK43/ZQDA"
+    "e5DEAICVQE1DQJeQDM5xY/q0qdi/JB6NGnDqRyoiFbAyGk/OSULipEoMyqwUkXP4AAAaCVws3k+4rGD5wm57sWzTLlF7QD9bjcg/"
+    "dmwJcipOwRdffRO02oeD8v/vP4GGxdGyTgUWAEipqmjsPG+0SLlR6o2dP9v9pJ9jZ7kGgBWkr9IA9DrC4sKzlyUBK/QhxwI0LI7D"
+    "D4skELDilHG/OCWQIlsqdHv6t388yOkFetWdc42Y5d9bACDmAUycgWS7B598/qXkt4KIApQUw6XzV4sCPGIg+ooJoMif0g+mfB/e"
+    "+ccHQWl9PNwtgM2/uRj184JD/xMD0LIsBsfWFGIAAwAGP3k9sMsMAFhR+joNcMkxuSJPuW9RPOoXx4WU7JfFvzwGF9Vl/ex8AMqn"
+    "x6eV4r7HnpMdTOAodcUvkxMtP/EiMcs/ELl0cTVwajFuu+fRoKYBpO/QIQOMDsyZd6vIwxMACHZNADl/GvgzumgmXnvrveA7f4X+"
+    "b96Hxo3jUX+LDvVLAqv79Cz5l+nxxjVDYbZVd97+xwwA70ESAwBWAi0YAjJIlJfMmlyO/8wbgOalscKZhhwIWERsQCyalsRiZqX9"
+    "J0FAZ2/9Frm3PqAAQHIq++sbkD71+IAN1iHnGzNmKipPujhgn/WXvocydXDphp0iKqduBNq7QN8YSN+NKv51pkIUes/GPz74OMhF"
+    "f4deAHS/mP8faOdf38lMRWHxrzK4+E8Dti4pRIQZAA0cQiS2BG47d4yg0slwqe3Qjzbialoai69v7oey0kJEj/9xe6C4ZnfMFJxw"
+    "wQ2dzi5gPkV2Wn96/R2RZgh0lDwwYwZe+evfDvpZwVq0L4oTfurFV8SkQGIDqCtBAIFeAhty/HQWcWklgpG58PqVYiJh8CP/zm8o"
+    "/v/AA3XYP58AQP/AAtLFcWhcEovvFvZDcUkphuS4Rc2N2s86izOCAIDNi6TcGn+SxQkW3oOf0oGUPBoN7IGvcjIOLIkV0XR9iMoP"
+    "C+PRsiQGn81LQNGUIuipPbAbCCDHNUC+ZOfTz7/qdHaBWEo6ga6tDfTlOspQoHOvWdInAIAWbYvijL/+9ntcuXCdoOrpc9CEPnLg"
+    "So3AzwECpaOAnL6yJ3Fjp4rixuK68zoLMol16IvvpeT+2z9/FfVLElC/MBb1BHoDrIdYHo29FxoxNNuNZLY/7IMsPduDZCsDAFaW"
+    "PjQYZJxGyUDglSuGo32ZHvsWxoc0CGhbGoOPbkyEbfIUCQR0SweQ44oeXSyq3QOVBujeSz9p+omCMidqO1AAQCkGTLK68E+ZJg9a"
+    "dfwhi5gA5fu99++PMGfeaowpPgYxo6cIMNB//DRxcVF3J09CtQu0B4MyKwRgiE2bKoDRoInlmHHCRbjnkd+gWR5wRI4/mMWNhwMA"
+    "B544D/tvkqP/AOsgPT+U/z/dY0dilgeGvBq2aQyCwACAlUCThoAMVP9ML645PlsUA5ITVduRBwIEfHDDAOQXFUvpABkEDJGnzKVN"
+    "ORYff/aF7IB653wUEHHzmrtE334wWuiUmQBz5q+WP3NfUOU4bHT+1TffYefDT+PMKxYiu/xkjLTUCGaF0ivk5KnOIiq1CPHjSsR+"
+    "mwtqUXHyHCxYfSdefePdzvRC91RDnywl+v/ybdQvH4T6hTEBj/7J+bcujcG7cwdjrL1KXL/NDID6Ni4pRIQZAA0cQqQJGahhOW5Y"
+    "iqbj8/kJIZ8K6AIBenx6UyJKSiYjqltNADloYgFOuuimXkegbW3SONmXX3tbODvKkwejdU65InikxYm///ND+XP3UdQsL9qnQx02"
+    "jSkmVoJaK3c8+JQYWrT2zvtx+z178cATL+CPr/9NpBC6769w/H5/4K/27Wn0/9hZQYv+Bf2/IhrLT5mAhEwvR/8asG9JISQMADRw"
+    "CJEolAKgC4LuOnuMyF/+cEs86hfGhbTQd2hdEoP/zktAZVm+6A6gOQGUlya6mkDA3OVbftK5/awv6ejovKHvXx9+gvSS49GPqP8g"
+    "tsyJWoDUYpx26QL5M/e5Cz3oux9pGoJqCvo04j/sxT+/l6J+oSOB1fH9C+PQuCgW391MxX9lGJLtFrdvqv1sszhDZg8YAGjgECIV"
+    "AAzK8sBVXoSmRbGqO+9AgoDmxTHYd0scTnflCiZgSFY5hmZRVC11BVwy71Y0t3Tlo4nSV3riFRdHv1Io6+55cYpwJ5SdICra+2J6"
+    "nrgkaHwZnvv9XzqdqppLtA2KiL5dRPW0dwQO6JV+r7Ar6kCVgz6p+P+mXZVS9L+of1B0Dcui8dBso3D+TP2rb9eSQkwYAGjgECJR"
+    "FGNFBYEvXjoKHUv1YcECkJDzb1wUJ9iAucdnIGZCtbhKeHiWzASkFqH02PMFjS9cxc94K8Xx/7CvHresuQuDM8tF5N9Xo3Pp81Ju"
+    "Pd9zFuobmw76TLx+PvpvfW1j0Jw/yf5bJB07sSYfAzI9AlSr/VyzOENqDxgAaOAQIrkYkPKWF9ZagKXhkQboDgLqb4kDluqx7Swz"
+    "RmSVI25ClagLGJ5ThbixJWJ4D83dv3fvs/j08y/RKvL7knOlKHd/QyP+9MbfRatf9974vr49TyoInIzrl23RBAug6aUU/v3vX2hY"
+    "kYz6BdEBp/4l/YqHf4kef71yGEy2GozM7QLVLLwHSQwAWAm0bgjIYFHV8nhHJf593SC0LIrBvpslxxkOQhHaDzdLNO2fLx8KW2Gx"
+    "qAugWwSH51RicFYlolOLxVhaarlzuM+A58wrMfPcazHjxIuQXnKcGPJDk+uIhu/LWfk/SgVkUipgGp5VLjYK4ojg0F0dMp3Tgaa7"
+    "a7D/Rjn6D4JuCb1aGo3rjs/i4j8N2LKkEBVmADRwCJHOAiRmerH05AxgWZQwbGo77kDL9wvi0b5Ejy9uSsAZzlyREkicWCnYAJoT"
+    "QBE99d33G1cqwABd7EOz/RPGTxPOl/rcA9nnf7SpAEo9ZJSdgE+/+FLVokDNLnnkb8uLNwTV+e+/OQ7Ni2Lw6Y0DkF1YjmE53Pqn"
+    "th1LClFhAKCBQ4hkoarloTluFEwpw9fz+6NJ5DYJBISXELA5sCgW/iUxuOssMwy508W8gGGdBYIVGCKPrFVAgVrR/k8JARGqX3Cd"
+    "dnlnRwLXAyjOX2rPbHvvIdTPjwqyLvUT0f/G09NEJw3n/tW3Y0khKgwANHAIkS5iPHC2B7vOGS1y5mTg1HbYwZB9N/cTQt/x7asH"
+    "o67cJtiAhImVP3utsJZEXHBkLsKFN6yU/B5V3SPClxz5+794HfVLh2P//BjUL+wfFB0icNwgg4CyshIMFq1/XPyntg1LClFhAKCB"
+    "Q4h0Ue4HcFNLoKA448NavlvQDy2LYkXNw9YzUzHGOk3UBgiqPQSAADEUNHlv0frtkuOL5KJAueK/47v/Q8OacaLqf/8tCUHTne8X"
+    "9AOW6PEItf7lcOuf2rYrKcSFAYAGDoFF2gMqCPzNxcnoWKIXhk5tRx1M+WGBzAYs0YsCyPM8ORiYWSEYASktoF0gIObwZ1WKmQbr"
+    "7npAOEAxaa8jMiP/jh8+RcPGHJH3378weM6fZN/N8QI4zqouYPqfbScYALAShAWAMFAxYJYHpzgdaFsUIxyk2k66L4SAzoGFsWhf"
+    "EoPfXTISrun5iJ1QLVoGh2oYCCj1CTSQaMP2BzuZgIipCVCc/77P0LDZhn03BN/5k660L47BS5eM6orgNPDssjhDdg+YAdDAIbAc"
+    "fEvgny4bAf/CGPwwvx/2L4gPe6Hv+f38fvAvikHTzXG471wTppUUCjZAAQJarBFQQAAxAcs33y35xfb2MO8O6Ogs+BO9/uuzsO96"
+    "ov0T+0RPSEfO8tiQmMm3/rHddDIAYCUINxZAGgzUsVgvnKLazrmvgQC90nevvzkeu842o3hKEeIzqsQ1w+Rsh8t3C2gJBJDQnQGX"
+    "LVjbeVNhX94e2KdDfmTn7//kD6hfYZQi/5v7xvm3LYzF61cMg8lazYN/NGCvksJAmAHQwCGwyMpocWJkrgtjbFV45+ohaFkYGzEs"
+    "QHf5vhsQoNe9v06Bb4YdAydVIiq9BokTqwQjoFw0pD4IkAsDzUWoPftqfPnNt5KTlO84CBvKX57y1/rmDuy/eQD23xiN/Tcn9JlO"
+    "YLEel8/M5cE/bDPBAICVIKzHA889LksYvEhjAQ4HBCjvS2DotxePxBxfFibYSwUjQCkCKhyUwABN61MXCNCkQpps+P/tXQd0XcXR"
+    "lm1Jrxd196b2ipq7rK7XJZkOBoy7sY0LYHA3uNBraKEkoUMooSSAwaYTQggJkAQSQnr7Ce4Vd1vS95/Ze6909Sy5Srr3SbPnzHG3"
+    "nma/nfmm7Ky7+iL8/JPfqUoCMZwNIAIj1/txaA8OvD5PivrXJOC7602dgoNdaww4eEMC/rrUjqyRQdEsy7V/7W1VRhcQzgDoYBNY"
+    "VIAsrEFKfi08owL41zIbDlyfgN1rDPiuG8vO1UbspvrvjfFovCke36yw4OHJg1BTNQrpeX70yo6IxkHKECR5/E1lAqdGcwKMWRVi"
+    "bPCaux7BgYPNrx42yhF0TF3xkz9z/TefYO+Dw7F7WRy+u44cv7FT9x839cL1490c/bO9BBMABkHXzwJ4z8AdE3KAm3oKA6i1E9aD"
+    "7FptFLrYf12icAgHrk/ElwuduGvCUIQrRyEj3yeaBqlMYHKFYHdLcwVSlGmDnZUJEFMMA+g5sBilZ8/AJ58rrx7K0bTeiYDK8Tce"
+    "/A4H31mO74iEXdNDSvl34p4T+aX9/maFFYXFPiTz3X/N7VNGFxLOAOhgE1iiQCmPBx5VUoXNK03Yd11it88CRDsFKStgwKHrEwQZ"
+    "IB19vcSOJ6YNwIzaAuSNKhWlAcoMxGXVIDE3JN4fsNOwIcoS0KuE8jXDplHEctagreyBszWhJ47lfoQU1W0FuycIi7cGPQZUo8fg"
+    "IKYtuR0bN2yQnKp4L0dvREAhJ3LPQmM9jvzhWey5zy1F/aR7ivw7mfSJ6P/mnrhvUhas3jN46h/bSzABYBB0m+mAD08dKhwcZwGO"
+    "nRWgnx+8XsoMHLkxHttWmfDbq5PwyJSBmDfOi+ryMWLiIDlsIgNxmRExfbBXTljcMqBxxFZ3UJQRiCTYWyEAyu9TZoH+rsUdFJmG"
+    "BMo6ZIcRl1kj3jegP0vP96FwdCkuCo3Amgty8MTFdvx3VQYOv70YDbv+1+x0RVag+Rnkzvf75PRVLxs21KP+L2ux79EK7F4Rh93X"
+    "UiMmRf2dn4Uigrf3ukSxl2PLKuEUY3+1P5ssNV1GB5wB0MEmsLROAMjglZVVYPsqI/auScTu1QZ8x9KmDnZSsFVSAAAgAElEQVSt"
+    "NmDHKqMgBaSvwzIhoN4B+vNvV1jw8ZUpeHLaANw4Phvzz/DiHN9wjC0ZC9eIcvQrrEZ6nk+6XeCVnL5NIQVuKeKnbAFlD3rnV2NI"
+    "USWKRpciUDEKU8KFWH6uC/ddMgRrZ/fGXxbbsX2lEQevkzIUuDkR+1bHY9dSeiUvFQfXzkPD5q9av2YnP6nboZG+0tin/O6hvTj8"
+    "xY+x9+Ey7L6mp3D+362hiN+kGeZ2rqLaf088MmWIIMM8859tZQYTAAZBdyEMvYsisHrr8Pi0wcCNvYRBZAJwYs6DyNLuVRIh2LnK"
+    "gD2rDdi3JhFHbkgQuqS0cuONvbB/TSJ2rDRiy7Um0Vz41SIHfnVlCj68PA3vzkvDujkZeGNOBt6am44P5qfhl1ek4vOrkvCPpTZs"
+    "usaMbdeSgySyQY6+p5CGG+OF49+7Rv0ZaO/oVoMZ362Mx+6l5GDN2PdEGId//zQa921rxVcrhEBJzZ8oMVD9XfF/1KuIhfqv1aP+"
+    "f5/h4FvLsPfuHJHq3728hxTtU7pf4/0jEkckqrSsAo68WnEetD6TLDVdSgftlAGoWZ8xfBzSC8L16YURsLAO2gMDvYvCsOfVoqK8"
+    "TDgRzgKcvlPZJTvjZqdswB5KNa9JFGSAyghHrk8QUn9DPBpUQuSBfp+c/YHrEgWhICdP5EJx9CIDscooEZC2PotwsBZ8tyoRu5eT"
+    "043D3tv64MCLE3H480fQuO3vx+kPUDv2KDne3IFDe1D/71/g4PtrsPcHoyW9EBm5pqcU7Wvs+FtE/zf2wuNTBwkSTGeB7Srb1fR2"
+    "1kHGsDomAHyw9HuwyPCRAXxy2iDOArR3lLnqaNklRHLiO1sR6c+kv9favz/pz7GG6utmUWsnRywa7q63Yc/9w3Hgldk49JsfoP7f"
+    "P0fD7m+BIwdOvDTQcASNB3ahYdNXOPzVSzj4wU3Y/9wF2HPHYOymDMQSOdqnz7zGImUndETU9qyWMjPl5eWCBDMB0N4WpXdBYQKg"
+    "g01gOTYBIANYVVGGnSvJSCe26XxYYlkHdKvBgt1EBlYmiBr8riWS7F6VgN03OLHne1nY+3Al9j1zLvb/dAYOrL0CB9YtxIH1i3Dg"
+    "jQU48Opc7PvJBOx7skYQiO9uyRD/367lPbBrUZzoP6CrfOLr0ddabdLB9320kOPHDb3wxDSO/tk2RpgAMAi6N0kgEmDLq8OPpw8U"
+    "hpEMpNZGmqWDyYC45khO2iz9HkXtK3pg13LJkQtysLgVoT8TtXypg3/3SmoeNTWTi1X6dPqKELmlLMCulQZBeu15nP7X2v6kd2Hh"
+    "DIAONoHlxAiAr6JUGElK23IWoBsSAiFmyZELsbQiZunvkNOnv0//VvPPf/LRP5FdG9f+2TYWMgFgEDBJEB3QtrxaPDtjABo5C6C5"
+    "o2LpoOiffr7SAF9lqSC9XPtn+5/OGQAGQXcnAUoWIFBZiu9WGoRQmpSMJQvroCtgYMe1RuD6Xnhu+gDZ+Wt/7lgiXVoHXALQwSaw"
+    "nJgOyCBSTfTZaQOFoSSDqbXRZmEdtAcGiMyK0tZKI6orKPrnzn+2ixEmAAwCJgitzgW41ojvViZyFoAdcJeK/sW9f079s90v5AwA"
+    "g4CdfytZgDAs3jo8MnkIcF0v7LjGiN3XGlhYBzGLgV3XGrBnpQHbVpgwtlSZ+seDf9j+RTgDwCBgIhRdBiADOaakApuXm7CHsgA6"
+    "MOIsrINTxcD2a4yCzD4wcSjM3PnPNr+QewAYBOz4j9ELEIbZOw73TcgUhpMMKDtgdsCxiAEir3tXJmLDMjOGF1fBmS/N/OfzzzpI"
+    "5wwAg4ANQSudq0URJOXXoqi4Ct8us2AfZwE0d2Qsp6YDKmERib3z4myYPPTiH6f+2eZF+BYAg4DJz7Ew0EfOAtx6YQ6wphd2rDBi"
+    "9zUGFtZBzGBg1zUG7Ls2Ef9dbEXemGpBajP43LPtL2QCwCBgQ3Ds+6uFESTn18Az2od/L7Zh/7WJ2EWlABbWQYxgYMcKkyCv15/v"
+    "gpmjf7b5hTwHgEHAjv+ksgAm7zisPs8NrIkXBlVro87COjgRDOxcYcSBlYn4+0IHckf6kVxA77Oz/WP7F+lUHfAgID50MXvoyGCm"
+    "FNQga2QAf7naIQwqGVZ2wqwDvWNg+woTGtfEY+k5Xq7968CWdFfJGFaH9KKaYBytCy7oFXcqK72oZn3G8HFILwjXa/0NsXTDLIBn"
+    "HBacWYCGVfHYvtyEXSuMLKwD3WJgx3ITDq5MxO+uTMaA4SGkcvSvuR3prpLBBED7TWA5DQAXRpAmE4FP5qfi8MoEYWC1NvIsrINj"
+    "EYAjq+Jxae0w0cjKnf9sA9OZADAImAicGgbIgFq843BJeCQOCQLAzocJiD4xQBmqI6sS8P6cDKQVsM1jmxfhDACDgA1Be90KWDer"
+    "D+pXJXApQAfOjuVoHexcbhQ3Vs7xj4HVW8fRP9s+cAmAQcAkqJ2eC66pGos9KwzYRVkAFtaBjjCwfZkJDSvj8eK0/nDQxD+2e2z3"
+    "CpkAMAjYELQLBmiEqs1bh6cmD0IjNQQuM2lu9FlYB4QBivx3LzdixzKTeM2SXrXkB3/Y9qczAWAQaA2CriJkUCmyGlNSic1LzCIT"
+    "QIaXnTDrQGsMbFtmAlbF46FL+MEfre0ES6SdbwEU1qzPGDYO6fnh+nRqbGFhHWiEgT6FYZjc43Dn+BxhcLcv5SyA1s6vuwuR0L0r"
+    "DPhmkRWFo6uRlCeP/GU7yToo0FYHGUV1SM+TCUAcEwAGZIwbpYyCCJLzauAe5cM/r7ZhH2UBlhmxi4V1oBEGiIRiZS9cd65LGvpT"
+    "GNb8nLCwDtKZADAIumwWwDMOi87MQ8O1chaACQDrQAMM7FhqxIEVifjjFU4MGR5ESn6NIKlanxEW1kE6EwAGQVc0BGRg02Qi8Ku5"
+    "qTh0bQJ2MAlgAqBR9F9/bTxm1gyTHvzh6F9z+8ASabaVXAJgQHTFA0GG1uKpw4WBUTi4IhE7lxqxi4V10IkY2L7EhCPXJODtmb2R"
+    "ki8RU63PBQvrIJ0JAIOgOxiC3gUROPJq8fLUfmi4Jl4YZCYBTAI6EwN7lhkRqRwrrqf25uhfc5vAEmECwCDoHgeBDK7dW4uy0nJs"
+    "W2LCd8sMnAlgAtApjp/whmvj8cglQ2D1sPPX2hawRFrVAZcAGBxdvhRAtde7xmej8dp4YZjZCXIWoCMxQOWmPcsM+GahFUVjqsS1"
+    "PzH1TwfngYV1kM4EgEHQ3a4F5ozw469X2rFvWSK2LzZi5xIW1kHHYGDbYpMoOV17tkfMpODUv/Z2gCXScU2AqYU169OHjUNafrie"
+    "uq9ZWAd6wgAZYKNnHK6oK0D9inhhoNn5MQHqCAxsX2zCgeUJ+HxeMvoXhcS1v3QdnAEW1kFaKzpIL6qjAIkJAB+QrntA0lU/fjg7"
+    "DYdXJDAJYALQQQTAiEMrEjApNAImufavNf5ZWAdpbdlGJgAMju5gIMgQW7x1OKu6GPuWGrCDHSBnQTog9X9kRQJend4XTo78NT/z"
+    "LJHj6oAJAAOl2xyUjMKweIP98UsGo2FFPLYuMmEn9QOwsA5OEwM7Fhuxm0jAIhPKSstg89K8f47+tT7zLBEmAAwCPggSAYjAmVeL"
+    "/NHV+O9VVuxdYhCGmwkA6+B0MUCOv3FFPG4/P0eMoebUP9uctBjQAWcAdLAJLJ3cEOgeh8Vn5IksABluJgBMAE4HA9sXmbB/WSL+"
+    "ON+JwcODSOb0P9u0gtjQARMAHWwCSycCviCCVLkc8NGsNBxalsAkgAnAaRIAIw4vS8C08HCO/tmeIZZ0wARAB5vAok1D4JlVxdi7"
+    "2ICdi4wsrINTwsC2hSYcWZaAV6f2hTOPr/yxLYvElA6YAOhgE1g6XwcZMgl4dMJgNCyPF4acnSAToZPBwI5FRuySSUBZCTf+sR2L"
+    "xJwOmADoYBNYtGsILKCGwAVW7FlsEAadSQDr4GSi/8bl3PjH9isSszpgAqCDTWDRdkLgkjPy0UC9AAvN2ElNgSysg+NgYPtCM/Yv"
+    "MeCreUkYMowb/9iGRWJSB0wAdLAJLHpoCEzHoSWJ2Ha1GTupHMDCOjgGBrZfbcbhJYmYGuLGP7ZfkZjVARMAHWwCi/a9AHWVxdhD"
+    "qd2FJuxg58/O/xgYIJLYsDQBL03uDwc3/rH9KohdHTAB0MEmsGhPAsyeOjxwYaYoBWzlLAATgDacP5HD3YuM2LjAgtHFlbDn8cQ/"
+    "tl+RmNUBEwAdbAKLxoegIIKk/BpkjwjgL/Mc2LvIgG1XmbHjahML66AFBrZcZUb90nhce6ZH9I/wxD+2X2kxrAMmADrYBBbtdUCG"
+    "3OQdhxnhYTi0OBFbmQAw+YkiP4SJA4sT8fHMNPQpDCO1gO/9a31uWSJMABgEfBDahQ0XRMQrbj+b3A9HliQwCeDov8n5b5d//G6h"
+    "UfSLUN8IP/bDdictxnXAGQAdbAKLPnRABp1qumPGVmDDAgt2LTQ2GX6W7q0DSv03LEnAg+OHin4RTv1rf15ZIkwAGAR8EDpiNgDV"
+    "eOuXxGPLAjN2XGVi6cY62LbAhD0LDfjrPAdyRvhFvwhli9j2sA7SYlwHnAHQwSaw6EcHZNhTCiLoWxTGJzNTcWBRIrYyCejWQvtP"
+    "fSEzw8Ng9HL0r/UZZYkwAWAQ8EHo0MeCPHU4g2YDXG0UTmC7DhwRizbO/8jiBLwyuZ/oD+HIn+1OWhfSAWcAdLAJLPrTQe/CEMze"
+    "Otw/PhMNixM4C9ANCQiRvt1XGbHhCrrzXwF7Xg03/ungbLJE9EYAIuvTh9UhLT9Un1YQBgvrINYxkF4QRnJ+BJnD/fjqMif2XW3A"
+    "tivN2LHAxNJNdLD1SjPqFyVg6TgvjJ5aQQq1xiUL6yCtPe1cUS2S80JMAPhg8cGKxgAZfJO3DhP8I3BwYSITgG7m/A8tTMT70zME"
+    "FlJlUsh2gnWQ1oV0wARAB5vAol8dZBSEYfPW4KmLB4lokByD1s6JpWN1sH2BCTvlH32lJbB6KfXP0b/WZ5ElzASAQcAHobMJgDOv"
+    "Bt5RVfjXPDv2XGXEtivZCXdlErLlSjMaFiXg5nNyYRJ3/tn5s90Nd0kdcAZAB5vAom8dkAMweuowJ1SIw1cnYusVZuwgEsDS5XRA"
+    "e3vgKgM+uzQF/YqC4koop/61P4MsYSYADAI+CFpiICmvBq9O6ocjCxOYBHRR2X6lCXsWGHFW1RiYvdz4xzY33KV1wBkAHWwCi/51"
+    "QDVgugY2prgCG+dbsGuBUTgLrR0WS/vpYMsVUtf/gxcMFc6f6/7anzuWcIfqgAkAg4wP2UmWApbUeXDk6gRsudyM7VeYWLqADrZe"
+    "bsbeBQb8YbZTXP2kK6Cc+mfbkNbFdcAEQAebwBIbOlAcQkp+BOsn98YhJgFdRrZdYcK+qxJxQfVImPjOv+ZnjSXcOTaN5wAw2Piw"
+    "nTgGKC1sy6tBydgyqRRwpVE4D60dGMup64AyOfULE/DDC4bAIlL/bBPYJnQPDKQzAdB+E1hisxSwlEsBXSb1/xWl/sVLf5z61/p8"
+    "sYRjiwCkFEbWpw2rQ2p+qJ4mZrGwDroyBtLkH1MKwniLSgELErFlvhnbLzexxJgOts03Y/8CAy6qHgmj3PinNb5YWAepnWXLmAAw"
+    "2NjgnDwG0gtDsObVoKykFJvnm7GTnIkOHBrLieuA9u3IVQl4+IIhouufejz4LLAOuhMG0pgAaL8JLLGpA4oWDZ46XDPOIxwJZwFi"
+    "h4BsnW/GnisN+PNsB7JH+OCUU/9aY4qFdZDaiTpgAsCAY6NzqodH+XlhCO9PSedSQIwRgAMLEnGJfwSn/tkGdlsbmMYZAO03gSW2"
+    "SwGWvBpUlJRiyzwzds6nurIJ21l0q4PN88w4siABj40fLPaOI3/tzxFLWBMdMAFg8PHha7dSgFs4FnIwWjs5ltZ1sHWeGXuuMODr"
+    "mU4p9Z/HqX+2gd3XBqZxBkD7TWDpSrcC+uDQlQZsmWfBdroZwKIrHYiu/yuNuJC7/jU/NyxhzXXABEAHm8DSRW4FeGtQXFyOjXOt"
+    "2CVKAdo7PJZmHWyeZ0H9gkQ8dJ406z+9gK/8aX1uWMJdgADkR9anFdUhNS9Un5ofBgvroDtiIKMgBIO7DldH8nCYsgBzLdhO5QAW"
+    "zXWwda4F+y434osZyRhUFEBSXgRpOsAMC+sgVUMdpBUyAeBDyIew/Q5UfljUlV+b0A+Hr2ASoCfZM9+IMytGi1n/RNYY92z7ujsG"
+    "0pgAaL8JLF1HB5RWtnlrMGJ0Jb65zCaVAnTg/LqzbJ5rwZErE3H32dns/HVwRljCutEBEwAdbAJL1ywFzAsW4uAVicIBEQlg6Xwd"
+    "bJZT/59OS0X/wiCSOfWv+flgCetGB0wAdLAJLF2zFGD31uDFC/vj0OUGbJ5jwba5ZpZO1MFW+cedc82oKSuGmVP/mp8LlrCudMAE"
+    "QAebwNL1dJAuEwDviGr8faYDu+cbsYUJQKcSICJdR65IxE1nuGBk56/5mWAJ604HTAB0sAksXbcUYHTXYbJvBPZfbsQWzgJ0qvPf"
+    "f7kBH0zKEGQshVP/mp8HlrDudMAEQAebwNJ1dUDOx+KpxY/OG4LDlydi02UWbJtjZulAHWydY8aOOWZsvMyCkuIyWD3ynX8d4IGF"
+    "dZCqIx0wAdDBJrB07V4AunM+uMiPL6YlY+88I7YwCehQArT5MgsOz0/EwnCeaMbkK3/anwOWsC51wARAB5vA0rV1QA6I7p6fUT4G"
+    "u+aamqJUzgR0jPM/NN+An17UHw5O+2uOfZawrnXABEAHm8DSTfoBPLW47YwcHOFSQIeQny1zzNg914R/zrSjcGSlaMJM18Hes7AO"
+    "UnWqAyYAOtgElu5RCqBGtN4FIfxiYjr2zzNg82wLtl1mZmknHWyZbcGBeQZM8w0TzZec+tce9yxhXeuACYAONoGle+iAGtGoIbBy"
+    "bKlwVjsuM2ErE4B2cf6bZkt1/0fOHSJ0zJG/9nhnCeteB0wAdLAJLN1sSqCnTjSoHZqfyFmAdor898414otpSRgyzC/eYuCHfrTH"
+    "OktY9zpgAqCDTWDpXjog50QNai/RlEAmAafl/JUMyq45JtSWFcPkreHUvw4wzhKOCR0wAdDBJrB0Lx1QetrhrYFnhA9/m+7A7jlG"
+    "bJltxjaWk9bBplkWHJ6XiBvqXFz31wG2WcIxpQMmADrYBJbuezXwosqR2DvHiK3s/E/a+W+eZcGBuQa8PaF3s0HTwd6ysA5SY0QH"
+    "TAB0sAks3VMH6fkSCbjvrCwRxVI0y1mAE3P+lDHZeZkJ31xqw6jR5eIJZtKn1nvKwjpIjSEdMAHQwSawdE8dULRKz9P2KwziV5NS"
+    "sXeOQZAAygawHFsHm+To/zJ/oWiq5Ct/2uOZJRxzOmACoINNYOm+OiDHRdfWfGNLsIUyALPM2DLLjK0sbepg40wLDs1NxJPnDuLI"
+    "XwcYZgnHrA6YAOhgE1i6tw6Uq4GLw17h2DbNtDABaMP5b55pwZ7LjPhyShIy5St/fOdfewyzhGNSB0wAdLAJLKwD5Wrgixf0x8G5"
+    "iSLK5SxAS+dPmRHKkGyfbUJd6RiYvbWc+uezw/YznwkAg4ANQZe4GugaXo0/T3Vi92yTiHaZBDQTgE2XWnBoTiJW1bj5lT8dYJYl"
+    "HPM64AyADjaBhXWgvhp4bvko7J5lxNaZZmyZaRY/dnch53/gMgNeG99XNE4K48W4YdvBGAATAAYBG4Iu9F6AwVOLm+tyRLS78VKL"
+    "5s5Xa6FMyK5ZJvxjqh35I6u48U8HOGUJdwkdtFsGILWoDil5ofoUevWMhXXAGDglDNChTM6XItx3LsrA/ssMIvrV2glrKZQF2Tvb"
+    "gAlVIwQ5IpLE+GIbwxgIn7YOUpkA8EHig6QvDKQVhGD11mDkqHL833Qrdsw0YTORgG4oG2dYcOgyA+49IwtGT630rDIL64AxgPbQ"
+    "ARMABhIbEx1igKLcRE8dZlQPw/7ZRmy+1Kq5M+5s2TTDin2zjfjFhHTRH5Ek1/613hsW1kFKF9EBEwAdbAIL66A1DKTJo4IfPDNT"
+    "RMHkELV2yp0lWy61YMdMM/433Ybi0eWweGtEZoTPCp8VxkCYCQCDgA1BV8cARbs06KZPYRAfT0jDvlnGbkMCNs+wYv8sI2b5ikQm"
+    "hOv+2uORJdzldMAZAB1sAgvroC0MkOMze2tQNqYMG6bbsONSM7bMsGBrF5aN0604PNuAH541FCZvLUf+fD7YRuYzAWAQsCHo1v0A"
+    "c3yFODDLiM3TrZo76Y6STdOt2DvThF9PSEP/wqDIgHDdX3sMsoS7pA44A6CDTWBhHRz3oNKjQd4aPHr2YBycbcCG6VaRCehKsnmG"
+    "BdsvNWPDDCvKi0tF5oNT/3w22D6GmQAwCNgQdGcMpMpvBQwsCuDTS1KxZ6ZJpMq1dtrtKRT9U91/vr+A6/46wBxL19cBZwB0sAks"
+    "rIMT7weoRVVxKTZOs2LbDDM2T7dgSxeQDdOsODTLgMfOGiwyHZz25zPBdjHMBIBBwIaAMaAmAUEkemox11eI/TON2DTNqrnzPl0h"
+    "MrPnUiN+fTHV/QNw5FHGg6/8Me7Z9qV0eAagpr1GAdciJS9YnyIOLgvrgDHQURhIyw/C7I3gh2cOxcFZBhE9a+3ET1Uog0GZjA3T"
+    "bCgbQ3X/iCA5fH74/DAGQh2ug9TCCBMABhobm1jCAEXHzrww+hYG8PFF6dh7qVFE0Vo781MRymDsu9SI2dVFSBBz/tn5a40vlu6j"
+    "g1QmANpvAgvr4GQxkFYQhMUbwdjRpfhmig3bp5uxaZoFW2JINky14tBMAx4YNxQmT43IbPBZ4LPAGAgxAWAQsCFgDBwbA0o/wPSq"
+    "Ydg7g/oBtHfqJyobp1pF5uLDC9PRuyCApKa6PwvrgDGQwhkABgEbAsbAcTMB+UEYvTW4d1yWiKYpqtbauR9PKO2/Y7oZ/5lix2gx"
+    "5z8iMhqMd8Y7YyDEJQAGARsCxsAJ1vDy6ZU86XbAe+MzsG+GUUTXWjv5Y8lmiv5nGDG1apjIYHDdn887n/cQ9wAwCNgQMAZOLQtA"
+    "UfTIUeX4zyQbdkwzYxORgKkW3cmGKVYcmmHA3bVZMNELf1z3Z8yz3QM3ATII2BAwBk6zH6AGEytGYM90EzZPpUhbf86fMhTvXNBb"
+    "pPy57s9nns98SFMd8C0APoR8CLtSP4CnBrfXZuPgDAM2TtFPFmDTFCt2TjPjH5McKBpZASvV/Tn61xwzLN1bB6l8DVD7TWBhHbTL"
+    "Yc4PIVlM+Aph3bl9sH+6ERsnW7FlikVT2SzL7qkmjC8fKTIVXPdnzLPdC2muAyYAOtgEFtZBe2GAomqbNwLviEr8+RIndk01iehb"
+    "SwJAJOTgdAOuD7tgIOfP+81nnjEAPeiACYAONoGFddCeGKDomkoBdSVjsFWk4M3YpIrEO1M2TLZi/3QDXji7v5jxL4wO7zefecYA"
+    "9KADJgA62AQW1kFHDQlaFPAKB0yOWAvnv3uaCb+/OBmZw3yw54WRxnvN550xAL3ogAmADjaBhXXQ7gdbFroe+NgZg3BgmgHfTrJi"
+    "82RLp8imyRZsnWIW6f/qMWPFqF+u+zPO2daFuiAByIusTy2sRYo3WJ+SFwIL64AxoD0G0vJCcHrD6FcQwC/Hp2HPVCM2dBIJIMe/"
+    "d5oRc6oKkeiuRTp1/OtAJyysA8ZAqEkHqQVMABgQbBS6LAbI8Zo9EYwaVYb/TLRju4jKO9b5E8mgjMN9NZkweSJIy2PnrzUOWFgH"
+    "Ka3ogAkAA4ONQzcgAQZ3DSaUDxdX8TZNklL0HeX890014q3zeosbCUneMFJ1oAMW1gFjIMQEgEHAhqA7YoCicCIBN4VycWCqAd9O"
+    "tGLzJEu7ysZJVuyYbMJfLnaiYHglrBz9a77vLKyDlGPogDMADBA2Et0AA0oU7vSG8NJZ/bG/nUkAZRU2TzJj+2QzzioZLcgG1/21"
+    "33cW1kEKEwAGARsCxgBlAezeMLKKfPjdhSnYPcWEDYIEnL7Q/7N/qhFLfF5u+mOssb3Jiw0dcAZAB5vAwjroLAxQVE5X8qpGl+Db"
+    "S2zYNsmKTadJAr6daMOBqUY8UjcUFk9EZBu47s+YZrsW0r0OmADoYBNYWAedhYFkmQQkuGsxrXwYvptsFgRAkIBTkA2X2LB3sgkf"
+    "nNcbvfOD4tohO3/GM9u0UPchAMl5kfUphbVI9gbrycCwsA4YA/rGQGpeEInuGtwimgKNwpGfrPPfeIkNOyZZ8LeLnCgaXiGuG1KZ"
+    "QevvjYV1wBgInZAOUpgA8GHhw9L9MEDsPykvBIc3jJfOHID9U4yiJHCizp8yBlsmWrBtogVnFo8WZIKu/Wn9fbGwDhgDoRO3A0wA"
+    "+MDwgemeGKBUPb0cOLjQh88uSBXlgBPNBNDf2z/ZiKt9eaKcwJG/9vvJwjpI7mQC0EMqAYTXcQmAwccGKPYwQFG70R1B6ahS/N/F"
+    "dmy/xIKNl1ix+Rjy7QQbDk424qGaoWLSn7q/gIV1wBgIxYwOUvLbgQAkeYKvMwHQfjNZWAenggGlKXBi2XDsmmQWBIBkUytCzn/v"
+    "ZCPePqe3+HfU9MfOn3HHticUazpoFD/mh+Hw+qpPiwA4PMFXUgq4CVAHm8rCOjjlTECipwarA27sn2wSjr41579zohl/Gp8Ez7BK"
+    "8dIg1/35zPGZC8UsAUjyhuB0V1ecFgGwu/0vcgZA8w1lYR2cMgaUKN7qjeDx2sHYP8mEby+2YdMEq5CNE6zYQiTgYhv8o8eKSX/s"
+    "/PnM8ZkLxaoOGpPzwkjyBuptudUlkjtf3fPUMgBu3zNMADTfUBbWwWk3BdKtgIz8IN49pzf2qEgAEYDdE02YVl6EeGr6445/Pm98"
+    "3hDDOmik9L/TGzhoz/aNPi0C4HT7H+MSgOYbysI6OG0MkGOn1L53eCW+Gp+MHZeYRXPg/klG3BBwiTJBKjt/Pmt81tAlCEBecI/D"
+    "5Rt+qgRA/AOHJ3CvIAB5wQ+hANkAACAASURBVAYdfGMsrAPGwGmSALrXHxpTLDIAhycb8FTdINi8YfHn3PTH+GIbE4p1HTSm5FMJ"
+    "ILTVmh1wq/35SSyJMdg9vlVMADTfUBbWQbuSgF7uWsytLMCH52SgX0FAPCREEwRZz3zWGAOhGNdBsIGuACZ5Q/8yZo4coM7onzwB"
+    "cPnnphTU0H8qXS1gYR0wBroMBvoX+GXnr/1nYWEdMAZC7UMACmqIAHwZN6jSeWoE4ALp2oDdHRjPBIAPJh/MrokBZx7f9dd6D1hY"
+    "B8ntqQMvEYBaOtu/jIuLiz/FDIBMALzhcLLIAPAmsQ4YA10NA1zz134PWFgHye1LAOrFzb38yJsn6fSPJgBOt688yStPFlImDLGw"
+    "DhgDjAHGAGOAMQBdEgDKAHiCL59i9C+W6AGwuMbmJeUFttO1AiYAOthcFtYBY4AxwBhgDOS1pQOpBODw+O5V+/KTXRJrGDo23ekN"
+    "/lnuA+CrgHzw+OAxBhgDjAHGQJ6+mwAdrsCCU50B0EwA4uJ6JuWFP+RhQFpvKgvrgDHAGGAMMAZCx9NBoyAA7tDZ6ob+UyYBTk/w"
+    "Z0wA+ODxwdMeA8rzvCn5LSW1SYInJGkFUXKC/04S6Wu1+AzcUKg5NlhYB8nNDwE1Uv+e5MZPnQBI0wDdgft4GBCDiw3MSTjpFo65"
+    "pbNNV4n699UOVu1Y1f93El3d84bg8ISF2D1h2NxhWN0RWFySmF0RmHJrWogxp6UYoiT6z6P/PYny/9PXIqGvTSI+izcsPtuxdXE0"
+    "AUlvQx9H6YLPH58/xgBO/B2A0BZrdsWpTgFUllQ7cLoC85kA8AHsbgdQcV7RTjzaUbXmrMkhCsdMDll2wInZteiVWYueQ+sQN7QO"
+    "PYbWoWdmHeKzapGQXSv+3JBdA2NuDcy5zc6W/h+7LPTEJ0XrfYoCGDjCj6GjqpEzpgqekkoUlpdjeEUZRlaWori6pEnG+kpQERzb"
+    "QvyRMQiopDpc3OLPywLN/55kTHWp+L+HVZQjr7QCruJKZI2uxuCRPvQb5kdGYUB8/wopsatICX0vCglJzJb0QN9zr6xoXdQiIYt0"
+    "UCsRjlz5e/fQ9x1uZV/aJlVq8qA1jlhYB8laDAEaWJakzuSfwpJnAbhCweT8CAOZgRzzGIh26K05DeXvkrMl50NOzJQbgSFHclzk"
+    "tEjo5+TQyLGRk6e/Rw6LInRy0Jmjq1FQViGcpy9cjHFnjsSF5w3HlIuKMGtiPq6c7sXy2S5cf3k27rhqKB5YNhiPXjsAz13fF6/e"
+    "koG370zFR/cl4TcPOPD7H9nxx0ds+PpxK/76hAX/eMqMfz1txn+fMeJ/zxqx8TkDtvwkEdteSMSOFxOw66X4Jtn9cjz2/rRXCznw"
+    "as8Wsv+Vln/+3cvN/16SBPF/k2x63oANzxnxzTNG/OfHJvzzKTP+/qQZf3ncij89ZsWXD9vx24fs+OR+Jz64OwVv3JaOF2/qg6dW"
+    "98MPVwzEPYuH4JYrs7Bybi4WzXRj7pQ8TJ9QiEvGF+Gcs0cgXDdaEJARlWVwj63EwBE+sTcSqQjD7JIyEkSWiDj1ypQIRA95Tyij"
+    "oWQsBHlQEQdl71vPODBh0Pp8soTa5wqgN7TuNJ1/cwbAklntTfLyVUAGZ2w5dqW2rY4CnV4pKjflRITzVpxHvBJ55kRgEVF3RPzb"
+    "ISOrkV9agbG+UoRqR2P8ucOEs1p4qQc3Xp6NB5YOxjPX9cPaWzOEs/v8IYdwgv94yoJvnjFhywsG4TzJwTa+HgesjwPejgPejQPe"
+    "k39UyzsqeVslb0XJmypZ34qsO468ESXrTkCiv4b6M0R/vrejRP19qb/f91R6oH/3RhwOv9YDe34aj20vJgqi8e+nzfjrE0QsbPjV"
+    "95146840vHRjH0GW7lyYiWvm5GLelDxMu7gQF5w7AsGaMWK/aN+GjKoWuKBsBJVGiKxRloEyMbTvtP+JMoEjXBB5ayYLEn6ORRJZ"
+    "WAfJerwC6PLfc5rpfxV7SPNYk7yh3/JVQK03t/tKa85dpN/lPyfDbXWFReRHUWGTcc+maFBKRVMESZE5pctL/CWoGTcKF18wDPOn"
+    "5mHN/Bw8uGwQXrihNz64JwVf/MguIu3//tiEzT8xYNfL8Tj0Wg/J8amdd2sOW3GCamdMTvb1OEECGtb2QP1rzdKgyNoTFfo/4tCo"
+    "E1E+zwl/ftX33EIHa3sIHQlREw41wYgmFGoiQb9eF4eDr/YQ+7X5eQP++2OjyEz85kEn3rg9DU+s6o87Fg7FklluXDoxH+PPG4Zw"
+    "7WgU+0rhGlslsCXKNi7K+NQIYijKE0MlLFH2gbI8lB1S9zZEkwQuPWhvM7qnBBtpCqDDE5gmJfFPvQGwBQlI8oRe45sAWm9uF3fw"
+    "R6XkJQNLxtbmkZy7YpApgiMDLQyyKyL+jXtsFUr8pTjjzJGYdnEBls/Oxb1LhuCFG/rgw3uSRQT59yct2Pi8QaTFj5DDeauVCFzt"
+    "xN9s6cSFwzshx92Ks1ScG8sxdUB6OppktE0m1CRC6FjJaKjJg5o4qPf7TSnjQGWOb581CtL36YMOrLs9XWQYbroyC5dP9YryRO24"
+    "URhTVYrs0VUCs9SjIBHOGkEQCJfU30CYpNJDi0xCG8SVhXWQ3H46aJrU68j1V0nu+7QJQNOrgLeJ+cI8DIgP7SmAs7VoSYmUyMFT"
+    "ipbSs0pqlhw9/dqSK71DkT2mSjSznX3WSFw2OV/UzR+5ZoCoL3/2kEMYbjLg5NiFE1AbenV0fpRDP7YjZwce+wTiWBkI2v8WhEFN"
+    "FtTZhbfjUL+2B3a+mCB6H7561Iqf35OC56/vi7sXDcHiWW5MuahQkISRVWUYMtInSACVFgwqXFN2ipoiHWqCoCK+9HMuMbCNTT4l"
+    "HQQb5WeAv7VnVma1RwmgiUE4vP7zpBIAvwfArP3Yjl6pmyr19xRV7Z2MIXW+N0XwuTXC4HlLKkUnOqVk50zJE5HXk6v6453vpYqa"
+    "OhlditIa34iK4KJT7rJjVxv5Np26DpwVi74IQ1tkQRAFpTShziqoSxHvxIms0vYXE0Rz5O9+aBeZBCKqK+fmYOrFBRh3xiiMri7F"
+    "gOF+0WdCpQbKGlAGgc4EkV4qMShnqQVhLuDSAtve0HEbAJPyQr+Ii4vr1Q5NgKpGwJyygiRvcBe/CcDsVElrthXJk0HrIV9vI4NG"
+    "jj+jICiasgI1YzDxwiIsv8yFR64dgHfvSsXXj9mw8Tkj9r/SUzKuraXj6ffXNdfQ2bFr7zi7m7RJFKJ7GNQkIYogNLweJ25p/PNp"
+    "syAIr9+WjnsWDcEV07y44NzhqAyNFVcsqaeFyDH1HUiEuU6UG5pKC0S0o8pl7By7uQ68MgHwBB5sp+hfxSAGDTImeUO/FlkAL78J"
+    "0N0cvVK7VO64UxozPktujsqhtGaN+Pt0R5yucV16ST5uuiILz6zph4+/n4S/PWER18cOvtqzOb3amoNvIyXPUbv2DpDl9ElCU7mh"
+    "tVLDm3HiCiZd66SrlK/floEHlg0SVyUvOn+4mM8wZJQPdjfdYpFuMyhlBWpypVkJImsQ3UejA1vCEuoEHQTFCOAkT2CC5LpPvwGw"
+    "BQlweAJPij4Ab7CeN7TrR/RUpzTmRkT0QUI/p2i+/3C/6Jo+75wRWDDdg+8vHYz1d6bh60etosHu8Gs9W0Q9TU5eqbu35eBlA8qO"
+    "hnXQ9QnC0aUGUWZoLXvwXjM5oFspv/uhAy/f3Bu3LsjEzIn5qDtjFIrKy4XDpxsvlDVQ+mgsLjEUpiUx4KuMXXkC4F6Hq3rE6TwC"
+    "1HYfgCcwU24EbOo2ZIktHSipQ/V1JSndGEGvLMnRU22eIoqBw/0oC4wVV+VWz8vBs9f1FdepaPAL3W1vXKe6fqVEM1SHpzT9MZy8"
+    "1kaYhXUQa9mDVsmBTLCpOXHLC4n48+NWvHlnKu5bMhjzp3px1lkjMKKCiEGoiRhQOYEyBjRQKSmqZ0f0GOjARrGETl4HXnkCYF7o"
+    "t3RtXx24t8OSmITNFShO8oYOJueJOhSTAB2DVZl61hzVS79PDUai6YgcvXxlqXdhAKOqynD+ucNFuvHhFQPw0b1J+PePTfju5V7N"
+    "V+WionnlShw7ee2dB0s3JAfqsoL6BoNcUmhYFycaEokYrL8jTdxWmDM5T9xU8JZWiMZcKiWIscyU4cupEVk/iRRItoP7C0IxVv8P"
+    "Pd3Ozl/1n2UUWJK8oc+SxW0A7gPQarOJuTc/vEJ1eYm9pzWx+KAU1bvCYt666LjPlhqIcsdWicEnNPzmB8sHiatMf3vSIhqTmobc"
+    "HOXoW0bz9GuO5rV3CiysAzU5OOrmwuuqWQiqGQh0U4FKdTTs6uWb+uD6+dm4ZPww0WNAtxPMTdkCeqOiRjT2Chsj5hkEhKSIfiBF"
+    "om0SS3Kn6yDYmFwQgdPtm9je9f8WWQCHx/dAciHVlQINSXlBsHSuDujApeQHkFoQQGo+HcQAHN4QDLlh9MikWfU1MORGkFIQwLCK"
+    "Mpx99nAsm50r5rD/5iEnvn2OavQ9Wk6va9PR83U5drLsZGMZA61dbWxsLWPwltRjQG9MvH93Ch5YNhCzJ+chUjcKrrGVsLhDSMyJ"
+    "oEdmDXpl0QAucvhkiyjokOxRcj77gyRtfGJjEpVy84LbrFllHtlht1f9P6oPwO07m5oNxBdlAtAJzj7YwtlTZG/KDQt23lM8fBJB"
+    "70K/GG076aIC3LIgU1wtorvzW3+SiIZ1PVrW6ddH3ZNXOXutjRUL64AxoAExUPcYRM03oGzBhucM+PUDTjy2sj+unuHG2WePQEFZ"
+    "OeyeZlIQLzIFrZAC9hHocD/pDdRTVj7JG3pP5fjbtQRAS8oADBoz2OkNfiORgACTgHZ2+MrBEc4+T3H2Eus25kREGm5EZSkuvGAY"
+    "Vs3Lxk9vzsBfHreI19ua2LwS1a+X7823qNNzIx47GSYajIHjk4IW/QWqEgIFFfTyJE3gfHxlf1w53Y3aM0aKTAGRAIUUUPnA5gmJ"
+    "zECqUjooCHDWOK+9SUCggbLyNrf/unbu/m/jOqA3+KrEOAL1nAVoh+heTp/RYRFzxenw5ETE3xtRRc6+CKvnZeNnN2fgT49apXq9"
+    "MjDnOCl8NnSsA8YAY+CUMwVi8FZUtkDpLVDdRjjyeg98+6wBv3lQIQUe8XomvcZIvUiUIaASpTFXei6bAhyln4BLB8HTS/9Tz1de"
+    "sNHSfvP/j3cd0D9LEADOAJx0dC810LRM5VPd3uQKY9DIaoRqR4nDQzV7erymVWdPkT07e3Zs7NgYA1r3FigNh61kCuj1TJpb8Iv7"
+    "knH3osGYclGBeM+D7B/1KSmZTcoatLSPnZA27zISaBDNf97Qb+NyS2zqQL0jlnwdsCzH6Q1s4V6AYzh8VXRPXfl2VXRPKTI6BKOq"
+    "SjHxwkLcftUQvH93spgfLoboqDvxObJnI8+OnjEQAxhoyhQo5YPXVTcQ5ACGHuuiLOaLN/bBktm5OOOskcgtrlRlCWqkLIGYUSAR"
+    "ArKh2jvaoD7FK6X/nZ7A7R2d/o9TswunJ/AzLgPIzr6VxhditQTonlS7z42g/wgfAjWjsXCmCz+5oY94TUxE9+q6/ZvRDXoS09b6"
+    "YLN0YmQVLS1etYtKx7byJG5nytHvMcS1+QwyT3nsfucounwgbJnSaChnCerf6IFvnzOKLMH3Fg4R74SMrioVdpXKoJQhpUZnh1d1"
+    "+4mbC9Ei/e8NNlhdgcoOTv9H3wbwT5fLAA3duztf+j11Op/YbNboKsFuqVGPuvLpeo2Yg69E91y375qOu5VhLW07zua/j9aI3rqo"
+    "d+2VKXDR79tHv3H/Xhvy/gnKe8cQ9UNN6gmQyudSPqfyMqM8/rnF9xVFEBRdHZtkHE0otN5zllM4J2oSq/QTRGUJdr6UgC8etole"
+    "glmT8lARKkZGoR+J4iXR5uZCyqx2b0IQUNL/n9GMHnWA3pFLpBgMmZVZTk9wE00FTPIGG5O8lI7ouiLARgw0PyB+bcoJo+fQWiRk"
+    "1cDhDmFYeRkmjC/EnQuH4MN7k8XztcRuW9TuleheZdDYiOh5sEqzoTrKMSkRjXoPlTqo+rlYxWEqzvVYDlR2ng1v9hDYOfhKTzFy"
+    "efPzieKBmH8/bcLfn7Tgr0/a8dVjDvzuYQd+8wMnfvlAMn7+/RS8c08q1t+Vjje+lyHk1Tt642e3S/LK7b3x0m198PwtfZvl5r54"
+    "7kbVr2/pi5/c0qfp3yiy9k7p/yN56+40vH9fCn5xfzI+eSgJn/3IiS8fdeDPTzjw9yetguj+9xmjuDq27YVEcbecrpI1rO+BRjWJ"
+    "iSYwComJJhvqWRWq556jyURrBILfmYgNaTVLoMLGvld64evHLHj+hr64aoYbwZrR6D/cB2O21EdAQZfNLRGCNNlGJ+vAZyR1uBAB"
+    "oO89cEtnpf+jHwd6WmQBPIH6rujwFTDRr80U4Q+VwGZ3hzC8vAxTLirEQ8sG4vMfOLDthYTmkblyOr/lFTyOWjR16FHXnKKdxVHO"
+    "XO3IlQdZlOhYceKqyJfGru7/WS9sfSFRND59/ZgVn/3QgQ/vT8a676XhxVt748fX9cWPVgzAnVcPwZp52Vg6KxeXT/NgxiX5uPjC"
+    "IjG0KTxuNMpDxSj2jcWoqhIUlZchr6QCruIK5BZXicxSimsMnDnFSHGXIcldDntuJSzZlTBmViFhaDXih0jSY5APcQNVMsCPuP4n"
+    "IOp/M9CHXoOb/0/D0CqYsyphy6mE01WBZHc5kl0lcGSPxoCiMuQWV4uarmdsBQpKyzGiogxjqseiJDAWvpoxGHfmSFxw/jBMubgA"
+    "l03Ow9WXunHNZTm4+cpMfH/JIDy5qj+ev6kPXr0jA+/ek4JfPejEl4/YBbEgUkGE6PDanmiI3p/WiJaSaZNnX6ijUGqiPWamQQeO"
+    "sbtKy+FF8t6p9vnQaz3FeyRrb0vHslm5YljRAJkQ9KIMgWyjuzghaKTJi05v6IAp2ze6kwmAVAawuQJ1YgRkl3H6rTj8zBrYXFKE"
+    "P3F8Ie5dPBifPuQQM7abQCkP2Gk5G7+NtC5L+zt3dSq5rShdeYb1zahoM9pZvCnVJSkN+a+nzfjiYbuIdl//Xjp+clMfkZa8Z9Fg"
+    "rJmfLaKRyRcXombcSJT4x4r5DPml5cgZU4HBI6rRp9AvMEX4IaNExkkRIpLxWREkZEWQSJItiUEllGUiHJLYPTVIHOpD/JAqBC5e"
+    "gNt/8BzWvvcJPvzNl/jFb77AR59+gV+SfNYsH0fJrz4n+f1xJfrfkTT9v59KX4uEvvbbH32Op3/6NuZecxcGFp+HuP5lsLnp1Ujp"
+    "c1NpjOZXqL8v8b3K3zd9/5IuWurHlBOB0xNERn4AA4b5kDlKIhVEiMZUl6AsOBZ1Z47EtAkFuGq6G2vmZ4l9eWJ1f/z09gyRDfn0"
+    "B04xB3/D80YceKUnGlsZi9uUbXinZR+OwJeMq2NlFfg8dxYhaD7fTYRAzrARISRC8MZtaVg+O1dcP+w/zCew1kQIRMmAGrIl+x7z"
+    "4qHhPxE4PP63ogPzzljy2wBBi9MT+jw5n96iDjRorpRTFGnOdQAWeeiO1RVCQVkZLrmgEHctHIKP70/CNnXDXtNVvKjUFRuE9j/8"
+    "6ohNFbVJ08vkv/dGVDSoROqq9HGD7NT//pQZn/7AgbfuScWLt/bBE6v643tXD8HimS5MvbhADDQZ6xuLwrIyZI+uFM4nNU/CRrzi"
+    "vGUHrjjvJoctO2tyfpSSdHhCwokJcimeYA0cLbJROpbQa27mrArklJ+PV978Oerrj0BPq7FR+vF/GzbjsmW3wphZjlTqkznO90Xf"
+    "e6s6oYhNdDgHhQ7JeFNTrUXWr5pQtCAR8v4YssgwhtC7wI8hI6vhKanAyEqJNJx51ghRV15xWQ7uWTgET63ph9fuzMAv7k/CHx+1"
+    "iVKL6NWJzi4oRCHqaeu2SAL3KnQgIYguG0T1ERxa2xP/eNKM125NF2PQqfm6b5FPJtw0v0ZqKEzSge85dQk0kt91eHxT1UF5Jy4p"
+    "3WB3+1bItwFikgAohoYMB6Uur5mTg4++nyzG6Dal9NUOXx1ZssNvN4YfXcelnyPawb/desR28LWeopP4D4/aRH36pVt640fXDMB1"
+    "87MwZ7IXZ509QkTo5NQzR1WJyJxShOQ4lGhcHYkbZWdOjpz+HnUgE0Zac1RHOzapfNT0UAph7DTwSS+zWbKr4K66EH/+x3+Eo21o"
+    "aNClNMpMYPX3HkbCkDKk0LTQ0zmb8vlURNJtK0TiqD0RndFweIKCiFnUpEEhDJkkSrYhLP7dwOE+uMcSWSiFv2YMJl1YiMWzXLhr"
+    "0WD8+Pq+Igv064ecwrnsejlelH1a9Hoo5SHVs9jRPQpq+8EZhHayodGNhVElA7IPf3vCgqfX9MPZZ42AxRVu2vOk2HT+DXQF3+kJ"
+    "/TNuQEnfFkF5Jy5BAOjxgSRPcIdcCoipZkBxP98dFAZi4aVubHzOIADT2EpKnx3+aUbxwtEf3aTVlJ5XhohER1rrpUdKKMVH9eCf"
+    "3ZGBR67pj+vmZWH6JfkI1Y0S8xQoPTxweLXYVyXdrqTYyeiTA5CicykyFw5dcR5yNNqmIz9NJ366Ynf78e5HnwrneuTIkSZHq7el"
+    "JgHnz1qOxCFlSD1NEtAe5CGaOERnHuj3nJRpILLgaiYLSnZBKUuQnaCsAvVhFJaXoSxQjPPPGybm49+9cDCevbEP3r43FV8+YhON"
+    "mzQdr+l2hJogKBkEJb3dRvaAA4z2IQRNAQSNMV7fQzyNTA+lJWRFYpMEiPR/LTX/3acOxrVYUjOgO/Bkcn5tTDUDkmGg1CJdp3hm"
+    "TV/J8a9nh98e6Xq1QWuqwavr7+oO77eohtdDpF4//aFTNH/9aMVAkYmZcnGhaBwbXlEq0vEZBf4WjT4kZKiNOWFhuMmAO5X7wq1G"
+    "6i0j8ySdS2pBGPGDSzHx8tVNDlbvq76+Xvz4yed/oOEkTc5Y17bgKLLQOoaS5ayC1S2VIuh+eqKMQ6UEQeSSiGheSblo5Dz7nBGi"
+    "0fOOq4bi2Rv64r37UkRfAmUQWkzOUxNfOXvQWlaMicFpZBhJh0TK3o0Tzbrjzhgp9i3GSIDS/LfPnuMfpTEBkL6wNbu6IskTOtL0"
+    "AWPgwNOPxOipBkw146aIlJn3CTr6NurxbUTy+1+RGnV++UASXr61t7g9QfU5eudgrH+sSL32LiIHH0ZCFs0Mr4Mptxam3BpYXDVw"
+    "eOlthLCoh6cXhpBOPxaExK8VSSXJp9ReWKSf20tSCyJCOhunlP43ZlbgJ6+928K5xsI6cqQelefPgSmrQnwfnao3gROattnOOBBY"
+    "aIm59Cih79XpjcDmqRHYJQwTlg05dcLZEIGgvgRqKvZFxoi+E7oRQs2lb96Vhi8esYuHdkR5QU0O1JmDtcc4fyzHtV31r/YQwciO"
+    "nybAHx4jgoiYIQGeQH1KQQ2c7sCL6iBcq9X0xR0e/xtyM6DuswC02cTWaea+mEbFzPqYEb3SfNfwmqqj/s3W6550HfL3D9vx2p3p"
+    "eGDZINEpT1e/qK5KUXxaXgAJmUoU39xEZ8mlhjkyomHYXVWIH1SMxCElMA4thYFkSKlIKSdoID0HjkXC4FLZKXdOSjs5LwSHO4CM"
+    "YbX4+u//Fk61oUGfqf/opWQqLl/1PfQcWNJp5Il0RlkTS04Veg4Yi/hBpZ2OFcKoQYiEW8Jv/KCx4kcaGkb4oVsh1GOivgnRayg1"
+    "H4fRX84eVASLMfmiQtxweRZ+fF0/vHNPCv78hAX7ftarue9ATbJVJQUmBscnQkeoNPBOnGj8pEZf6hVR+sF0LCK4dnpDjWZXdUij"
+    "5r/oJX0AqytwLkVoes8AUHqP0sU5Yyrxn2dN0uAVjvxbOPp6dQPe+qOjkENre4ho/oPvp+CZ6/vipisyxb3uytAYcfd7wLBq0WSj"
+    "dvJUV6VObnLySnq1ZSMX/ZkfvQaWILdiPKZdfQNuvf8p3P/ES/j+4y9qJvc++hMsu/kBhCZcAVuuD4lDyoWT6QxnZnf50W/UGfjf"
+    "xi3Coeq19h+96uslAnDN7T9AXP9iEY13+LnOlwhTT93h5wUsvUnCj93lgyGzHGkF4RZ9CUpPglKWFOUFuQdBuR7pcFPmoEpcNaWb"
+    "DAtnuEQW7bU70vHbH9mla8nrj0UMuJQQTQLqiQS8F4frr8gSOtZ9FkDU/kX0/0FcXFwvPWQAmj9A//4mpzf06+R8MRhItzcCaJNp"
+    "syn9LJpClEcrultUH12jVzt6ucOe0pAbnjXg4weT8Oz1fXHd/GxcdMEwFPtKkD26CkmeoHQljh44kiN56c66/LrXUdfcmm9dtDDe"
+    "eSHhXOnnN9zzGDZu3ga9rUOHD+ODT36LqvFzRTagozMBIgPgCSC9qAZf/eUfMZYBkD7nvGvuEISuozMA5PytudUCWzfc+zg2bN4K"
+    "va3Dh4/gg1/9VpRFEgaXtVkWiW5aVE8fpSiViLS6OZGIdr8iHwrKysVLopdP9eKBpYMEMaBM3I6X5NdE1X0G8lRSOvfdufmwgeze"
+    "W3H461MWMbdDeZVQax91DBFX/+y5gQk6if6jBwP5JyeJMoA+swBK7Z9G99KgEDoUggV2YWdPafujonolfa804q2PE3XHXz3kFMNu"
+    "brkyE5MuKkR5cKzork/PD0iNTrKjp0Y8SlfSHfejr8O17uSPF+mSo1v7zi+bIl29XnHbu28/JsxfhYRBpR2eCSCSQRmHp19eL772"
+    "kRjoAWhUObySs2bClFXZoT0ATfgprMG69z7WPX727N2Pi+etFKWCkyWREjloef1RZA3cUtYgmhjQMBy6+lp3xihxy+nhawZg/V2p"
+    "+MsTFnE1rsWUyzbKCF2+t2CtZA/PPWeEaOjU7aAgD139E6/+/Tquf7FJL9H/UVkAh8f/iegF0GEWQEn/u4sr8H/PGKVxvWu71nAM"
+    "ydmravVvtazTN66Lw/+eMYr78g9fOwALpnvEbO280nKkFwSaupmbavPHcvTtE8KbnAAAFmlJREFUZMCpUezhZ19tcnJ6jHTJfiup"
+    "7e/27kP5ubNFg15HZgKo6YzqyudeuixmbgEoJOXdX34msjodfQNAIUlPvPC69PWP6B8/O3d9h9JzZsHUTvhpLWugEANTFDEg4j50"
+    "VJWYpjhhfBFuvWooXri5t3hT4qhsgRwcRA876io2E8JmSr0AN12RhYTMGj0PCGpMyqfbTtUX6yz6V5b0gSw5/gv12gtAh4NSaAT+"
+    "Q6/0FA6yMeadfY+jnb2cwt//Si8xHOfV29Nx18LBouO4PFgs5so73SHReKRO3VN9/nQj+pM13oah5aiZdJWIkIQgNhzcWz//tTDg"
+    "RGA6ErP0/9MgoBdff0/6+kfqddsLoDi4A4cOITjhChg6miAVhEU5pm7KQvF1G2IIP6+98xEsOVS26MjsyNHEgK490ywMo9JjIJfw"
+    "+hT4UVhWLq7GLZ+ViydX9xPvWGx4zthcHlSyhl2IFNTLfQBPreon9QHoMQNAtf986gMJfBQX50nUW/Qf1/IDjUhI8gR/IfcC6OpG"
+    "AB0CcnY0FU4wvxghAOqD1moa/21p2tWfH7dg7R3puOPqobh4fBFGVpWIO8nK3Xl1VC8MaCc5+jb3I1+65/7o82tbGEc9L8X3Hjx0"
+    "GMVnzuiUFLfN5cOA0Wfi48++bHJ0JHQtUBeiSnHTr6n2n9AJQ4AIP1RPf+qldTGEH0lPBw4ewsi6qTBnV4kemM61g0c3INL8Aiob"
+    "0CRMGqBF9oLsAWVLaZQuPdpE7yy8//0U/I9IQWuZAlXJsemp3xghAM9d11e/BEDc/Q/Dmus7X6fRf/SNgGpd3gggwBPIh5eXYudL"
+    "8aLmpTfmqrwg2HTtjn5fzcDfjhMTxqgLn+4N05hSepCGGvOoS9ic0+zsaUAOpQFFQ15UM57We9F8za0Gn37xdcykuNWfc87y29Cj"
+    "E7rcydHR1bZ+I8fhgSdfwp69+8TX10smQPkUv//T33D2jCXiGlyHZ0boOpSHUt0hfPXXf4qvr8fUf2tL2beZS24RGQytpiW2PI/N"
+    "xECZjEmlP5qVQkGDUkKgLCHN7IiMG4Wls3PFC5e/fDBJ9BC1uBr8tqrRUL6BoDdbC4UAvBuHB5cNFJkQ3d0EkDv/7Z7gu3rq/D/u"
+    "crj9r+otC6DUxag55otHbNIjMRpfATwqun9DdZWHDtObcdjyQqJ4ke4HKwZixsR8lAXGijv11lzpqp3SmCfdZW3Zea/XrlYlsh1c"
+    "fDb+9d9vhUGkqDYWlhJpimtufUcjrbBzrrmJa2RDyzGidioW33g/nnjxDbyw9l0xKEgref61d3D3w8/j/MuuQUZRrdzcFuokAukX"
+    "cxI2b92uK0J0ogTymlsfkm9JaE8ATpQU0O8TKRCZArl8QLM9qIeI5n3QUKOXb+6N3z9ix356VOnto0sHSvmSAhytswSNZHPficPl"
+    "Uz2i0VlnGQA5gA4dcWT7AzqP/qMeCcouH+30hvbq7Y0AAjOx2cdX9xdOtrNvAajB3xTdq1jzgVd7imlgdIhWz8sWh4qemE32StcX"
+    "1V34wtlHpfG11u+JGxeave5Hv5Fn4Ku/xFYEp9S6r77uXsT1G9MpBEDRGWUDqOxApZNeg0p0IfRZyPFTRqezollyTvT1SPf/lAlk"
+    "zBAA+XNeueouMaxIrwSgVVGTArlfiMZvK7MLlAZiCrLG+ErEbaLvLxkkmo430Fsr6tKBOkug9BLIWdBOcf6vS19/36u9xNhm6g/T"
+    "1S0AOfp3eANPyM5Vs5n/p0QCHO7AfeKlQB1lAWiDib1Sswt1xHc0wJSaWONrrdTu34zDxucNePfeVHF399JL8kUqnyZTSS+W1TQ3"
+    "6MmP18Sisz+WQ6Ma6EtvvN/CscbKqpl4lehA76zpgM0Ybh55rCfp6LR/a/ghMvT6u9L1P+pF0PtSKAph3X/RfBg1GJXc0ZkC+pEy"
+    "rVSCTFSVDuhKcbhuFJbOcuEnN/UVjyaJ64hKloCIgWyTO6O5sF5O/79xZ5oIqMT3ogN9tpz5H9xKD+7FGAGQPqhhUOVghzf032TR"
+    "D6CPa4HKBlMn7M9uy5CyADQbut0cfhRwVdfwiHBQ7X7tnem47apMnHnWSHEoaC6Bum5PqXyFYWvVoNcZQk6DoscZi26KmR4A5TN+"
+    "+fXfpbnvog6tvS67o9CAIRrTPGvpLTFDIBWSQn0vaRTdyX0MWuuyvUWZWaA0GSa1kiWgQIcib3rV85Fr++OTh5z4jh5JequVsoHS"
+    "XNhOhECxz4fX9UTtuFEiKNRV9O+VOv/tLt8qrV/8O71SgCs4T/QC6IQAkNBGExiLysrwzfNGwUBPhQSoI/yG6Pq93KxHL3+9dHNv"
+    "rLgsV9y3zxpdKRoRxSGQo3thzFSp/O7iUMjwkQOlCPqXn/9BGMbDdM0N+lxUolCczNSrboi99G0XxQ/9+OvffRUT+FEI5OQF1yFx"
+    "sHbPJXe6RGcJ8gPSZEPx+JeUJaA5JPTy5/jzinDXoiF4955U6Yn2N1sjBKeeIaB/I94C+CBOfB0iJfrKqNLQH1FW/ENc/+LkmGn8"
+    "i1rKB05wegLv6K0hkEBIDpjY3/afJTZNBTzWaOAWHfpqhy+nrw6+2hO/+5Fd3KGdM9krmvWGjKhqYr2GqNp9ajdy9m0JRdGm7ErR"
+    "2PbfbzfJhrJBREr1OpjgJj5LfctpbtT0RkOAumLkFmui9ESMrJ2KbzZsiQn8fO+Hz4rP3N3xk9zKrQOTPOqYCAGVEShDSm8f3Hxl"
+    "prj19G1rhOAESwbKS4ANZLc/iMMz1/cTX5PKEzqzw41J3lCjNbPqrBhp/DtOFiC3cqTTG9qtt4ZAQQKyIqgKjcGfHrWKyL3xraPf"
+    "tD8qpS87/ENre4o6Fr3zfdV0N8b6xqJPoU+8dkeslhy+zR0+Kp2v9fetN6EoiAzisMhk/PyT3+muoUv5LLu+24NltzwoBvMokafW"
+    "umORBgLR7Yjhkcn48Ne/b7FneljKZ9m5ew+W3ny/uNJJ+8b4OUYvgapsQIGaNMUwJOYSUOmUCMHbd6di808MR5UM2rLfjeT4343D"
+    "kXU9cc+iwcL5K9ek9Tb0x+kKPCo70VhL/bfREJjrX6O3UoDkfKThQAOGV+OGK7Lwz6fNzZ2qCqhkh3/49R7442M2PHdDH/GUMEX4"
+    "/Yukhj26QkL1e3rvW2G03Smd3x6RnDmrUvx8wryVeOrl9fjFr3+Hz778WjOhOu3Hn/0B6z74lXikqCg8qelZYDbe+sMPjZQW+Jm/"
+    "SuCHyIC2+PmTwM/692X8hCaJ2xKMnxPfV2WGiRhv7A20IAR2VwjeknKce+5wkcp/794UcWW66Y0D2XY3yvabuv3X3ZmGujNGCpvv"
+    "8EiEQ2vsNkuggfrlnN7Qv4xDSwd2EQIglQJScktsTnfw02QamqKjUgAJgYuYYHxmRLwKdd65wwXDpPGQz17XFw8tH4QrpntQESrG"
+    "gOFyh36WlNKnf6d+oIMd/ukZcYqsxdvqsqPtPbxOU6FGLbqp0GtQqSAo9BnZ+esXP9RUR9MBqbmUfq/PCA3xM6xWDIkyZ8n4oal/"
+    "jJ/T22NV2YB+rSYENM2QrkxfcN4wYb+fjLLfdMPK5grJNX9d2uoGmvdvc/mnxHjqv/UsgDWnssyeF9rjlK43NNLVNr1IstyYQmkm"
+    "0ZQiv8MthB7IoXftqYbvlmr4EoAkEGr92buUyHfdhTH3UorOr6mQQ6HSlWK4NdcPyzF1kKQz/NhV+JGvdbG0ow7ULyTSr025kTbs"
+    "dw0MOdK8DrLzutsHT6A+qaCWXrZ8Klab/k6QBPiWOqnG4Q006NOABJuce2tCf671Z+wuInpG9CA60AUL44cxcBwMyNelj2m/dXmW"
+    "Ag1J+aIk8bV54Ig+XSX1H70URtPL7g68RmyHWI/2ymdhHTAGGAOMAcZAUAsdNDq9Icp8HrLl+Gq6WOq/jVsBmZVZ9rzg/zmp4cGj"
+    "z0wAC+uAMcAYYAwwBpwdnvqvgc3tu1l2kl3V+Ue9GJhbeb7TG1Kcv676AVhYB4wBxgBjgDHg7ATn7/AE3o7rX2zqorX/tjMBNpfv"
+    "BlKA08ulADY2bGwYA4wBxkB3wUBAdPzbvaH/GDIrs9R+sTssheXE2z3+lwUJ4H4AHYCShXXAGGAMMAacHauDRmpYdHjDB8w5FV29"
+    "7t/WktiOqX9xP7sn+HWSdDOAmwL58LEBZgwwBhgDXRkD9eTvbLmVi7qp81eW9I0bM8tLHN7QDumeLDcF6gCgLKwDxgBjgDHg7aj7"
+    "/l1m1G87NgXmhQ41pUj48PHhYwwwBhgDjIEug4GAFPm7/W/GpXms3ajp78RIgM1VdbWTxsF6g3Q7gEmA5oBlYR0wBhgDjAFne0T+"
+    "+RGaDPmlaUBJX9nxdffov8WSJgW6/HeIIUHcD8CGhw0PY4AxwBiIeQwE6qWO/+A3CUPH5sn+rrvW/Y8/KdDh8j+VzNcDdQBcFtYB"
+    "Y4AxwBhwnrrzb0gSL/yFd1hdVZXdvOnvuEtKifQZYba7Ay8l5fO4YDY+bHwYA4wBxkAsYiDQQNNuHXnhPbZc3xmSi2Pnf2IkIGu0"
+    "3e4JviEeDuIZAToAMwvrgDHAGGAMOE/M+TfSy6aOvNBBS07Vhez8TyETYO9fnGz3BN9lEsCHjg0vY4AxwBiIDQwExAM/Dm/4sM3l"
+    "n8LO/zRIgGXImAy7J/ALJ/cE6ADYLKwDxgBjgDHgbNv5NyjO3+qqnin7Mq75nw4JsOZUpto8gbd4WiAfPDa+jAHGAGNAvw1/ITi8"
+    "oQPm3Mqp7PzbsydgaMBh9wRe4ceDtAY5C+uAMcAYYAw4o50/zbDJC++x51SMl1wXN/y105JfSUrzWB2ewPOqOQE8LIgPIhtjxgBj"
+    "gDGgZeRfT0N+6KqfLbeCu/07aEkkYFCl0eby/0AqB/DEQD74bPwZA4wBxoC2E/4cnuAGS6a/SnJVHPl3IAmAGBhkzfGtcuaF6apF"
+    "Iz8gxAaQDSBjgDHAGOhEDDQqs/3t7uCfLEOL89n5d87qoZQEbLnV02jIgvSKoL/e6Q1QOoaFdcAYYAwwBhgDHYWBRvI31I/m8ATe"
+    "oSft2flrRALMuVVhhzewUarBCBJAzIwPP+uAMcAYYAwwBtoZA/4GZ16wgfyN1VX9eFxKia1FnxqvziQB8iuCuSW5dnfgo6SCCJwe"
+    "f4PT42cSwAefjT9jgDHAGGgfDHhI/PXSNb/gfltu5WK5L60pGOWlyZIbLlJKbLYc3w9p9rJoDnQTEVA2joV1wBhgDDAGGAOnhIFG"
+    "p9svNfu5/d9Q1lnyPcLxK4/Y8dJuNW+ENadqrsMT/C4pT2QD6sXm8cHng88YYAwwBhgDJ40BPwWSDUl5NbC7/O8Z+hdnqQJPdv46"
+    "Wk2pGGNmeYnD7f9c9AV4AlQS4GwAGz82fowBxgBj4MSjfk9Tyv+QLdd3C71SK7kavuan+74Amhxoy636vtMbPJLkDSlMjrMBbADY"
+    "CTAGGAOMARw36qeUv8v/d3tOZUT2LxRgcr0/BlbTRlld1efa3f5vm7IB3BvAxo+NH2OAMcAY8LQZ9Tc6vWHYcv3PmgdV9pZcCqf8"
+    "Y7ck4B47yOby/djpDTWKmQHcG8CHnx0AY4AxwBjwRNf6I7C7A9/YsqumNNf4ucs/VleLKxrWrMrzHe7AX6UGQdEbQE2CfAhYB4wB"
+    "xgBjoFtiwC+ywtIwuWA93e03ZpYPkDwG+Q52/l1gNW+keFo4t/p+auyQbwpwk6Dmh5CFdcAYYAx0+tW+hiRvsJHKw3aX/ytTZvWZ"
+    "UYEjd/l3odViU61ZZZU2l/89h5eecAzR/c4Gh4ckQOMdWVgHjAHGAGOgS2LAX++gDHA+3esP7LC6qlY7BpYlSW6Co/4uvlQbnJVl"
+    "sLmqJ9vd/j87KRvgDTU63BI4tAcpC+uAMcAYYAy0r+OnUb4R2D3Bw9QXljiowi07Bo76u9mi64KCCNj7FydbXb7VdndgkzOvhu59"
+    "NsrZACYCbIDYCTEGGAOx7/gbaUqswxuCzeX/0JJVEVT5Ar7e101XC9ZnGDh6iDXHd7vdHdhGLFEQAVEaYCKg/SFmYR0wBhgDp+r4"
+    "w7C6fb+y5vouiMuKGCTzv5qb/Hi1YIASEciszLLmVt9v9wR2S0QgJGcEuEeADRA7IcYAY0DHGJDKuPQqrCjrhmFz+z615FZPiBtU"
+    "aWwO/EQGmBcv9WrJCK1ZPo/V5b/D7gn8TyICYWKVRAbqdQB0FtYBY4AxwBiQMNAUoAlb7QnW212+jyw5lRPjMgosrWV8efE6HhEQ"
+    "QDH2LR9gy61ebHf7vxavDQoyEJBuDri5PMBGmI0wY4AxoGVjH9X25ea+/Xa3/6dmGt+blWWIGhHPjp/XqROBuEGVTnNu9XSb2/8e"
+    "AU1qGJSzAtLtgUY2hGwIGQOMAcZAB2KAbC0FX16K9sOixm93Bb6x5vjuM+VUjFLN62fHz6s9VnSzyIgEU7ZvtM3lv83uCfzV0ZQV"
+    "CKlLBEwG2BGwI2AMMAbaz+nXy06/Kdq3uf1v23L90039i/u1+igcL17tuHqqgCWyAra+o1JsOdWT7G7/y3ZPYIOzVTIgalNMCNgZ"
+    "sDNgDDAGTrSZT7KdLZy+wxOot7v9X1jc1beasstHx8XFxTebZwrS2PHz6pRFQGs5J9qRUz5EIQMOcZVQgFa6hiIBuoEHDbEBZCfI"
+    "GGAMtNq9L9tHf6PDG4x2+r+3uvx3WjIrquNyS2yyye3Rli3mxauzVqus0za0ItuSW3WJ3e170uHx/5FArACarqbIDSzUucoZAnYI"
+    "7BAYA90NA1Lf1NEOX6rpuwO77K7Ah7bcqpuF00+Jdvoc7fPS3WoCZctu00GFTmt2dYUt13e9wxN4x+YO/JsOQBMhEBmCoFIykFhw"
+    "c1OhIlofWBbWAWOAMXByTr5F5lPVGyUcPtm+CKiHyu4J7Ld7Al9YXb4fW3J8Ey2Z1V7qtToh+8qLlw5Xm2A19Rvd3zK03GfLrl4k"
+    "lwv+ZHf790uEQCEFJCFxUORsgTKMSCIH0oFS7r4qPQbRwgabdcAYYAycfrTeqij2Rx20yBG9kKDs6NU2TQQ7jXa3f4PdHfzIluv7"
+    "Eb3HIrr3k0Y4okylfG+f7+7ziu11bCD3HZViyq0caXP5x9lyqxfZXf6n7Z7Ax3Z34N9EDKQ7rtHkQDpMQrwyUVCEDR7rgDHAGGhv"
+    "DKhtjHDsobZtkhTVN9jd/q0OT/BLm9v/pi23+gGrq3qWJdNfZcgszoobER3hK7ayqabPkT6vLrlkkB+rY3VEgnFo6UAiBnaXL2jL"
+    "9U215Pqvs+f6nrS7A6/bPcH3bR7/Zw63/892d+B/Nk9gl90d2G93+Q/b3Qr7DsFBWQQW1gFjgDFwqhggh+8OwO7yUzPeQbvbv5cc"
+    "u93t/5fdE/jS7g780uEJvGVz+1+25fjus+T4FlhdvnOsOYEya1aZJ67pqd3j2kJ2+Ly65erRXDI4CeZLIy7Tx2QYsqozzdmlhaah"
+    "lSNNWZXF1pzKMktuZZXFXeUn8sDCOmAMMAZOFQOWXF+11MNUXULzT8yZ5cPJsRszywfEOfKTWl7FO56dY2fPi9dJkAKl8aUFOWCm"
+    "zIsXLx2XOo+yWbx48WrHpRABFVFQi3IAWVgHjAHGQHtgINrGtLBBvHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9evHjx4sWLFy9e"
+    "vHjx4sWLFy9evOI6af0/MaNaBeQS1BMAAAAASUVORK5CYII="
+)
+
+PWA_MANIFEST_JSON = """{
+  "name": "Rescue Now \u2014 Vehicle Recovery & Transport",
+  "short_name": "Rescue Now",
+  "description": "Request vehicle recovery or a planned vehicle movement, matched to a checked and approved local operator.",
+  "start_url": "/app",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f2a44",
+  "theme_color": "#0f2a44",
+  "icons": [
+    {"src": "/icon-192.webp", "type": "image/webp", "sizes": "192x192", "purpose": "any"},
+    {"src": "/icon-512.webp", "type": "image/webp", "sizes": "512x512", "purpose": "any"},
+    {"src": "/icon-512.webp", "type": "image/webp", "sizes": "512x512", "purpose": "maskable"}
+  ]
+}"""
+
+SERVICE_WORKER_JS = """
+const RN_CACHE = "rn-static-v1";
+const RN_PRECACHE = ["/manifest.json", "/icon-192.webp", "/icon-512.webp", "/favicon.svg"];
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(RN_CACHE).then((c) => c.addAll(RN_PRECACHE)).then(() => self.skipWaiting()));
+});
+self.addEventListener("activate", (event) => { event.waitUntil(self.clients.claim()); });
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (RN_PRECACHE.includes(url.pathname)) {
+    event.respondWith(caches.match(event.request).then((hit) => hit || fetch(event.request)));
+  }
+});
+"""
+
 ICON_LINKS = ('<link rel="icon" type="image/svg+xml" href="/favicon.svg">'
               '<link rel="icon" type="image/png" sizes="32x32" href="/favicon.ico">'
               '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">'
-              '<meta name="theme-color" content="#0f2a44">')
+              '<meta name="theme-color" content="#0f2a44">'
+              '<link rel="manifest" href="/manifest.json">'
+              "<script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){})})}</script>")
 
 # Raster icons (generated from the same motif; embedded so no static files).
 APPLE_TOUCH_ICON_PNG_B64 = (
@@ -2753,6 +5048,18 @@ class OperatorLocationIn(BaseModel):
     sharing: bool = True
 
 
+class OfferRespondIn(BaseModel):
+    """Operator response to a dispatch offer (reference + phone identity,
+    or a driver session cookie)."""
+    operator_reference: str = ""
+    phone: str = ""
+    accept: bool
+
+
+class ChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
 NAVIGATE_HTML = """<!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2908,6 +5215,11 @@ $("go").onclick=async()=>{
    {enableHighAccuracy:true,maximumAge:2000,timeout:15000});
  }catch(e){showAlert(e.message,"warn");}};
 $("recalc").onclick=async()=>{try{await route();showAlert("Route recalculated.","warn");}catch(e){showAlert(e.message,"warn");}};
+// Job deep-link: /navigate?to=<postcode|address|lat,lng>&label=<job leg> auto-starts navigation.
+(function(){const p=new URLSearchParams(location.search);const to=p.get("to");const label=p.get("label");
+ if(to){$("dest").value=to;
+  if(label)$("status").textContent="Job navigation: "+label+" \u2014 starting\u2026 allow location access.";
+  $("go").click();}})();
 </script></body></html>
 """
 
@@ -3225,6 +5537,11 @@ del _page
 def create_app(store: Any = None) -> FastAPI:
     app = FastAPI(title="Rescue Now API", version="1.5.0")
     store = store or build_store()
+    try:
+        ensure_staff_from_env(store)
+    except Exception:
+        logger.exception("staff seed from env failed (accounts table missing? "
+                         "run migrations/004_accounts.sql)")
     api_key = os.environ.get("RESCUENOW_API_KEY")
 
     origins = [o.strip() for o in os.environ.get("RESCUENOW_CORS_ORIGINS", "*").split(",") if o.strip()]
@@ -3238,6 +5555,37 @@ def create_app(store: Any = None) -> FastAPI:
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response
+
+    # Lazy automation ticker: while the service is receiving traffic
+    # (operators share location every ~20s when online), run the dispatch
+    # tick at most once a minute and the document-expiry sweep at most
+    # once a day, in a background thread, so offer fallover, no-show
+    # flags and automatic suspensions happen without an external cron.
+    _tick_state = {"dispatch": 0.0, "expiry": 0.0}
+    _tick_lock = _threading.Lock()
+
+    def _maybe_tick() -> None:
+        now = _time.monotonic()
+        due = []
+        with _tick_lock:
+            if now - _tick_state["dispatch"] >= 60:
+                _tick_state["dispatch"] = now
+                due.append(("dispatch", run_dispatch_tick))
+            if now - _tick_state["expiry"] >= 86400:
+                _tick_state["expiry"] = now
+                due.append(("expiry", run_expiry_sweep))
+        for _name, _fn in due:
+            def _run(fn: Any = _fn, name: str = _name) -> None:
+                try:
+                    fn(store)
+                except Exception:
+                    logger.exception("automation tick failed: %s", name)
+            _threading.Thread(target=_run, daemon=True).start()
+
+    @app.middleware("http")
+    async def automation_tick_middleware(request: Request, call_next: Any) -> Any:
+        _maybe_tick()
+        return await call_next(request)
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception) -> Any:
@@ -3438,7 +5786,7 @@ def create_app(store: Any = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "rescuenow",
-            "version": "1.9.0",
+            "version": "1.10.0",
             "auth": "enabled" if api_key else "dev-mode (no API key set)",
             "persistence": store.persistence,
             "features": ["quotes", "jobs", "drivers", "payments", "stats", "operator_signups", "rescue_requests", "operator_documents", "photo_describe", "live_map", "navigation", "uk_wide", "weather_uplift"],
@@ -3469,6 +5817,30 @@ def create_app(store: Any = None) -> FastAPI:
         return Response(base64.b64decode(APPLE_TOUCH_ICON_PNG_B64),
                         media_type="image/png",
                         headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/manifest.json", tags=["health"], include_in_schema=False)
+    def pwa_manifest() -> Any:
+        from fastapi.responses import Response
+        return Response(PWA_MANIFEST_JSON, media_type="application/manifest+json",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/icon-192.webp", tags=["health"], include_in_schema=False)
+    def icon_192() -> Any:
+        from fastapi.responses import Response
+        return Response(base64.b64decode(ICON_192_WEBP_B64), media_type="image/webp",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/icon-512.webp", tags=["health"], include_in_schema=False)
+    def icon_512() -> Any:
+        from fastapi.responses import Response
+        return Response(base64.b64decode(ICON_512_WEBP_B64), media_type="image/webp",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/sw.js", tags=["health"], include_in_schema=False)
+    def service_worker() -> Any:
+        from fastapi.responses import Response
+        return Response(SERVICE_WORKER_JS, media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
 
     @app.get("/terms", tags=["health"], include_in_schema=False)
     def terms_page() -> Any:
@@ -3955,6 +6327,11 @@ def create_app(store: Any = None) -> FastAPI:
                 if str(intent_id).startswith("pi_"):
                     fields["provider_payment_intent_id"] = intent_id
                 store.update_payment(payment["id"], fields)
+                if new_status == "failed":
+                    _enqueue_staff(store, "payment_hold_failed",
+                                   f"Stripe reported a failed payment hold for job "
+                                   f"{payment['job_id']} (payment {payment['id']}).",
+                                   job_id=payment["job_id"])
         return {"received": True}
 
     # -- drivers -----------------------------------------------------------------
@@ -4286,6 +6663,13 @@ def create_app(store: Any = None) -> FastAPI:
         except Exception:
             logger.exception("document upload failed for %s", reference)
             raise HTTPException(status_code=503, detail="upload failed on our side — please try again in a minute")
+        # Full-auto verification: every upload re-runs the checks over the
+        # operator's whole file. Never fail the upload because of it.
+        if _env_flag("RESCUENOW_AUTO_VERIFY", True):
+            try:
+                run_auto_verification(store, driver_id, trigger="document_upload")
+            except Exception:
+                logger.exception("auto-verification failed for driver %s", driver_id)
         return {"reference": signup["reference"], "doc_type": doc_type, "document_id": doc["id"],
                 "status": "pending", "message": "Document received — Mario will verify it."}
 
@@ -4431,6 +6815,31 @@ def create_app(store: Any = None) -> FastAPI:
                          "vehicle_registration": body.vehicle_registration, "vehicle_class": body.vehicle_class},
             "created_at": _now_iso(),
         })
+        # Automation (Phase 2): create the Stripe hold automatically when
+        # Stripe is configured, then start dispatch. Both are best-effort —
+        # a failure here never loses the customer's request; exceptions land
+        # on the staff queue instead.
+        if stripe_pay.payments_mode() in ("test", "live"):
+            try:
+                checkout = create_checkout(job["id"], CheckoutIn())
+                store.add_event({
+                    "id": _new_id(), "job_id": job["id"], "actor_id": None,
+                    "event_type": "payment_checkout_auto", "from_status": None,
+                    "to_status": None, "lat": None, "lng": None,
+                    "metadata": {"checkout_url": checkout.get("checkout_url"),
+                                 "source": "auto_dispatch"},
+                    "created_at": _now_iso(),
+                })
+            except Exception:
+                logger.exception("automatic checkout creation failed for job %s", job["id"])
+                _enqueue_staff(store, "payment_hold_failed",
+                               f"Automatic Stripe checkout creation failed for job "
+                               f"{job['id']}.", job_id=job["id"])
+        if _env_flag("RESCUENOW_AUTO_DISPATCH", True):
+            try:
+                start_dispatch(store, job["id"])
+            except Exception:
+                logger.exception("auto-dispatch kick failed for job %s", job["id"])
         return {
             "reference": reference,
             "contract_url": f"/contract/{reference}?token={contract_token}",
@@ -4568,6 +6977,637 @@ def create_app(store: Any = None) -> FastAPI:
             "platform_fees_gbp": gbp(platform_total),
             "average_completed_job_gbp": gbp(gross // completed) if completed else None,
         }
+
+    # -- authenticated portals (Phase 1) + automation surfaces (Phase 2) ----
+    from fastapi.responses import HTMLResponse, RedirectResponse
+
+    PORTAL_CSS = """
+  :root{--navy:#0e1626;--amber:#ffb400;--ink:#101828;--mut:#5b6b82;--line:#d9e1ee;--ok:#0a7d4f;--err:#b3261e;--warn:#9a6a00}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:#eef2f8}
+  header{background:var(--navy);color:#fff;padding:22px 18px} header h1{margin:0;font-size:22px} header p{margin:6px 0 0;color:#c8d4ea;font-size:14px}
+  header nav{margin-top:10px} header nav a{color:#ffd25e;margin-right:14px;font-size:14px}
+  main{max-width:860px;margin:0 auto;padding:18px 14px 40px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
+  label{display:block;font-weight:600;font-size:14px;margin:12px 0 5px}
+  input,select,textarea{width:100%;padding:11px;border:1px solid var(--line);border-radius:9px;font-size:16px;background:#fff}
+  button{padding:11px 18px;border:0;border-radius:10px;background:var(--amber);color:#141414;font-size:15px;font-weight:700;margin-top:12px;cursor:pointer}
+  button.ghost{background:#eef2f8;color:var(--ink);border:1px solid var(--line)}
+  .hint{color:var(--mut);font-size:13px;margin-top:4px}
+  .errbox{background:#fdecea;color:var(--err);border:1px solid #f5c6c0;padding:10px 12px;border-radius:9px;font-size:14px;margin-top:12px}
+  .okbox{background:#e8f7f0;color:var(--ok);border:1px solid #bfe6d4;padding:10px 12px;border-radius:9px;font-size:14px;margin-top:12px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+  .badge{font-weight:700;font-size:12px;padding:3px 9px;border-radius:99px;background:#eef2f8;color:var(--mut)}
+  .badge.done{background:#e8f7f0;color:var(--ok)} .badge.bad{background:#fdecea;color:var(--err)}
+  .badge.soon{background:#fff4d6;color:var(--warn)}
+  form.inline{display:inline} form.inline button{margin-top:0;padding:6px 12px;font-size:13px}
+"""
+
+    def _esc(value: Any) -> str:
+        return _html.escape(str(value if value is not None else ""))
+
+    def _portal_page(title: str, body: str, account: Optional[dict[str, Any]] = None) -> Any:
+        nav = ""
+        if account:
+            links = {"customer": '<a href="/account">My bookings</a>',
+                     "driver": '<a href="/driver">Driver dashboard</a>',
+                     "staff": '<a href="/staff">Staff dashboard</a>'}.get(account.get("role"), "")
+            nav = (f"<nav>{links}<a href=\"/request-rescue\">Request rescue</a>"
+                   f"<a href=\"/logout\">Log out ({_esc(account.get('email'))})</a></nav>")
+        html_doc = f"""<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rescue Now — {_esc(title)}</title>{ICON_LINKS}<style>{PORTAL_CSS}</style></head>
+<body><header><div style="display:flex;align-items:center;gap:12px">{LOGO_SVG}<h1>Rescue Now — {_esc(title)}</h1></div>{nav}</header>
+<main>{body}</main></body></html>"""
+        return HTMLResponse(html_doc)
+
+    def _expiry_html(raw: Optional[str]) -> str:
+        parsed = _parse_date(raw)
+        if parsed is None:
+            return '<span class="badge">no date on file</span>'
+        days = (parsed - _today_london()).days
+        if days < 0:
+            return f'<span class="badge bad">EXPIRED {abs(days)}d ago ({_esc(raw)})</span>'
+        if days <= 30:
+            return f'<span class="badge soon">expires in {days}d ({_esc(raw)})</span>'
+        return f'<span class="badge done">in date to {_esc(raw)}</span>'
+
+    def _session_account(request: Request) -> Optional[dict[str, Any]]:
+        payload = parse_session_token(request.cookies.get(SESSION_COOKIE))
+        if not payload:
+            return None
+        account = store.get_account(payload.get("aid") or "")
+        if account is None:
+            return None
+        return account
+
+    def _require_role(role: str):
+        def dependency(request: Request) -> dict[str, Any]:
+            account = _session_account(request)
+            if account is None:
+                raise HTTPException(
+                    status_code=303,
+                    headers={"Location": f"/login?next={request.url.path}"})
+            if account.get("role") != role:
+                raise HTTPException(status_code=403,
+                                    detail=f"this area is for {role} accounts")
+            return account
+        return dependency
+
+    require_customer = _require_role("customer")
+    require_driver = _require_role("driver")
+    require_staff = _require_role("staff")
+
+    def _set_session(response: Any, account: dict[str, Any]) -> Any:
+        response.set_cookie(
+            SESSION_COOKIE, make_session_token(account), httponly=True,
+            samesite="lax", path="/", max_age=SESSION_TTL_SECONDS,
+            secure=_is_production_env())
+        return response
+
+    def _role_home(account: dict[str, Any]) -> str:
+        return {"customer": "/account", "driver": "/driver",
+                "staff": "/staff"}.get(account.get("role"), "/")
+
+    def _safe_next(next_url: Optional[str], account: dict[str, Any]) -> str:
+        if next_url and next_url.startswith("/") and not next_url.startswith("//"):
+            return next_url
+        return _role_home(account)
+
+    def _login_page(error: str = "", next_url: str = "") -> Any:
+        body = f"""
+<div class="card">
+  <p>Log in to your Rescue Now account. Customers see their bookings, operators
+  see their verification, documents and jobs.</p>
+  {f'<div class="errbox">{_esc(error)}</div>' if error else ''}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{_esc(next_url)}">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" autocomplete="email" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Log in</button>
+  </form>
+  <p class="hint">New customer? <a href="/register">Create an account</a> ·
+  Operator? <a href="/register/driver">Claim your driver account</a> with your
+  reference (e.g. RN-ABC123) and registered mobile · New operator?
+  <a href="/operator-signup">Sign up to drive</a></p>
+</div>"""
+        return _portal_page("Log in", body)
+
+    @app.get("/login", include_in_schema=False)
+    def login_page(next: str = "") -> Any:
+        return _login_page(next_url=next)
+
+    @app.post("/login", include_in_schema=False)
+    def login_submit(email: str = Form(...), password: str = Form(...),
+                     next: str = Form("")) -> Any:
+        account = store.find_account_by_email(email.strip().lower())
+        if account is None or not verify_password(password, account["password_hash"]):
+            return _login_page("Email or password not recognised.", next)
+        return _set_session(RedirectResponse(_safe_next(next, account), status_code=303), account)
+
+    @app.get("/logout", include_in_schema=False)
+    @app.post("/logout", include_in_schema=False)
+    def logout() -> Any:
+        response = RedirectResponse("/", status_code=303)
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
+
+    def _register_page(error: str = "") -> Any:
+        body = f"""
+<div class="card">
+  <p>Create a customer account to see your Rescue Now bookings in one place.
+  Booking a rescue never needs an account — this just links your bookings to you.</p>
+  {f'<div class="errbox">{_esc(error)}</div>' if error else ''}
+  <form method="post" action="/register">
+    <label for="name">Full name</label>
+    <input id="name" name="name" autocomplete="name" required>
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" autocomplete="email" required>
+    <label for="phone">Mobile number (the one you book with)</label>
+    <input id="phone" name="phone" inputmode="tel" autocomplete="tel" required>
+    <label for="password">Password (8+ characters)</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required>
+    <button type="submit">Create account</button>
+  </form>
+</div>"""
+        return _portal_page("Create account", body)
+
+    @app.get("/register", include_in_schema=False)
+    def register_page() -> Any:
+        return _register_page()
+
+    @app.post("/register", include_in_schema=False)
+    def register_submit(name: str = Form(...), email: str = Form(...),
+                        phone: str = Form(...), password: str = Form(...)) -> Any:
+        email = email.strip().lower()
+        if len(password) < 8:
+            return _register_page("Password must be at least 8 characters.")
+        if store.find_account_by_email(email) is not None:
+            return _register_page("An account with that email already exists — log in instead.")
+        if len(_normalise_phone(phone)) < 10:
+            return _register_page("Enter a valid UK mobile number.")
+        user = store.find_customer_by_phone(phone)
+        if user is None:
+            user = store.find_user_by_email(email, role="customer")
+        if user is None:
+            user = store.find_or_create_customer(name.strip(), phone.strip(), email)
+        if store.find_account_by_user_id(user["id"]) is not None:
+            return _register_page("That booking record already has an account — log in instead.")
+        account = store.create_account({
+            "id": _new_id(), "email": email, "phone": phone.strip(),
+            "name": name.strip(), "password_hash": hash_password(password),
+            "role": "customer", "user_id": user["id"],
+            "created_at": _now_iso(), "updated_at": _now_iso(),
+        })
+        return _set_session(RedirectResponse("/account", status_code=303), account)
+
+    def _driver_claim_page(error: str = "") -> Any:
+        body = f"""
+<div class="card">
+  <p>Operators: claim your driver account with the reference from your sign-up
+  (e.g. RN-ABC123) and the mobile number you registered with — the same pair
+  you use to upload documents.</p>
+  {f'<div class="errbox">{_esc(error)}</div>' if error else ''}
+  <form method="post" action="/register/driver">
+    <label for="reference">Operator reference</label>
+    <input id="reference" name="reference" autocomplete="off" placeholder="RN-" required>
+    <label for="phone">Registered mobile number</label>
+    <input id="phone" name="phone" inputmode="tel" autocomplete="tel" required>
+    <label for="email">Email for this account</label>
+    <input id="email" name="email" type="email" autocomplete="email" required>
+    <label for="password">Password (8+ characters)</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required>
+    <button type="submit">Claim driver account</button>
+  </form>
+</div>"""
+        return _portal_page("Driver account claim", body)
+
+    @app.get("/register/driver", include_in_schema=False)
+    def driver_claim_page() -> Any:
+        return _driver_claim_page()
+
+    @app.post("/register/driver", include_in_schema=False)
+    def driver_claim_submit(reference: str = Form(...), phone: str = Form(...),
+                            email: str = Form(...), password: str = Form(...)) -> Any:
+        email = email.strip().lower()
+        if len(password) < 8:
+            return _driver_claim_page("Password must be at least 8 characters.")
+        signup = store.find_signup_by_reference(reference.strip().upper())
+        if signup is None or not signup.get("driver_id"):
+            return _driver_claim_page("Reference not recognised — check your sign-up reference.")
+        driver = store.get_driver(signup["driver_id"])
+        if driver is None or _normalise_phone(phone) != _normalise_phone(driver.get("phone") or ""):
+            return _driver_claim_page("Mobile number does not match this reference.")
+        if store.find_account_by_email(email) is not None:
+            return _driver_claim_page("An account with that email already exists — log in instead.")
+        if store.find_account_by_user_id(driver["id"]) is not None:
+            return _driver_claim_page("This operator record already has an account — log in instead.")
+        account = store.create_account({
+            "id": _new_id(), "email": email, "phone": driver.get("phone"),
+            "name": driver.get("name"), "password_hash": hash_password(password),
+            "role": "driver", "user_id": driver["id"],
+            "created_at": _now_iso(), "updated_at": _now_iso(),
+        })
+        return _set_session(RedirectResponse("/driver", status_code=303), account)
+
+    # -- customer dashboard ---------------------------------------------------
+    @app.get("/account", include_in_schema=False)
+    def customer_dashboard(account: dict[str, Any] = Depends(require_customer)) -> Any:
+        jobs, _total = store.list_jobs(customer_id=account["user_id"], limit=100)
+        areas = {a["id"]: a["name"] for a in store.list_service_areas()}
+        rows = []
+        for job in jobs:
+            quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+            price = gbp(int(quote["total_pence"])) if quote else "—"
+            payments = store.list_payments(job["id"])
+            captured = [p for p in payments if p.get("status") in ("captured", "partially_refunded")]
+            if captured:
+                price += f" (paid {gbp(int(captured[-1]['amount_pence']))})"
+            operator = "Not assigned yet"
+            checkout_link = ""
+            if job.get("driver_id"):
+                driver = store.get_driver(job["driver_id"])
+                if driver:
+                    first = (driver.get("name") or "Operator").split(" ")[0]
+                    area = areas.get(driver.get("service_area_id") or "", "")
+                    operator = first + (f" · {area}" if area else "")
+            else:
+                for ev in store.list_events(job["id"]):
+                    meta = _event_meta(ev)
+                    if meta.get("checkout_url"):
+                        checkout_link = (f' <a href="{_esc(meta["checkout_url"])}">'
+                                         "Complete your card hold</a>")
+            rows.append(
+                f"<tr><td>{_esc(job.get('created_at', '')[:10])}</td>"
+                f"<td>{_esc(job.get('pickup_location'))} → {_esc(job.get('dropoff_location'))}</td>"
+                f"<td><span class='badge'>{_esc(job.get('status'))}</span></td>"
+                f"<td>{_esc(price)}</td><td>{_esc(operator)}{checkout_link}</td></tr>")
+        body = f"""
+<div class="card"><h2 style="margin-top:0">Your bookings</h2>
+<p><a href="/request-rescue">Request a new rescue</a></p>
+<table><tr><th>Date</th><th>Journey</th><th>Status</th><th>Price</th><th>Operator</th></tr>
+{''.join(rows) if rows else '<tr><td colspan="5">No bookings yet.</td></tr>'}</table>
+<p class="hint">Operator details are limited to a first name and area until dispatch
+confirms your job — that is deliberate, for everyone's safety.</p></div>
+{CHAT_PANEL_HTML}"""
+        return _portal_page("My bookings", body, account)
+
+    # -- driver dashboard -------------------------------------------------------
+    @app.get("/driver", include_in_schema=False)
+    def driver_dashboard(account: dict[str, Any] = Depends(require_driver)) -> Any:
+        driver = store.get_driver(account["user_id"])
+        if driver is None:
+            return _portal_page("Driver dashboard",
+                                '<div class="card">Your driver record could not be found.</div>', account)
+        reference = _driver_reference(store, driver["id"])
+        docs = store.list_driver_documents(driver["id"])
+        doc_types = {d["doc_type"] for d in docs}
+        evaluation = evaluate_operator(store, driver["id"])
+        status = driver.get("verification_status")
+        if status == "approved":
+            status_card = ('<div class="okbox">You are checked and approved. Keep your '
+                           "documents in date — approval suspends automatically while "
+                           "any document is expired or unchecked.</div>")
+        elif evaluation["blockers"]:
+            status_card = ('<div class="errbox"><strong>Not approved yet — exactly what '
+                           "is missing:</strong><br>" + "<br>".join(_esc(b) for b in evaluation["blockers"])
+                           + f'<br><a href="/operator-documents?ref={_esc(reference or "")}">Upload documents</a></div>')
+        else:
+            status_card = (f'<div class="card">Verification status: <span class="badge">{_esc(status)}</span> '
+                           "Your documents are on file; automated checks run on every upload.</div>")
+        vehicles = driver.get("vehicles") or []
+        vehicle = vehicles[0] if vehicles else {}
+        doc_rows = (
+            f"<tr><td>Driving licence</td><td>{'<span class=\"badge done\">on file</span>' if 'driving_licence' in doc_types else '<span class=\"badge bad\">missing</span>'}</td><td>{_expiry_html(driver.get('licence_expiry'))}</td></tr>"
+            f"<tr><td>Hire-and-reward insurance</td><td>{'<span class=\"badge done\">on file</span>' if 'insurance_certificate' in doc_types else '<span class=\"badge bad\">missing</span>'}</td><td>{_expiry_html(vehicle.get('insurance_expiry'))}</td></tr>"
+            f"<tr><td>MOT (optional)</td><td>{'<span class=\"badge done\">on file</span>' if 'mot_certificate' in doc_types else '<span class=\"badge\">not uploaded</span>'}</td><td>{_expiry_html(vehicle.get('mot_expiry'))}</td></tr>")
+        jobs, _total = store.list_jobs(driver_id=driver["id"], limit=100)
+        job_rows = []
+        for job in jobs:
+            allowed = list(TRANSITIONS.get(job["status"], ()))
+            if job["status"] not in TERMINAL_STATUSES:
+                allowed.append("cancelled")
+            actions = "".join(
+                f'<form class="inline" method="post" action="/driver/jobs/{job["id"]}/status">'
+                f'<input type="hidden" name="status" value="{s}">'
+                f'<button type="submit">{_esc(s.replace("_", " "))}</button></form> '
+                for s in allowed)
+            offers = [o for o in store.list_offers(job["id"])
+                      if o["driver_id"] == driver["id"] and o["status"] == "offered"]
+            for offer in offers:
+                actions += (f'<form class="inline" method="post" action="/driver/offers/{offer["id"]}/respond">'
+                            '<input type="hidden" name="accept" value="1"><button type="submit">Accept job offer</button></form> '
+                            f'<form class="inline" method="post" action="/driver/offers/{offer["id"]}/respond">'
+                            '<input type="hidden" name="accept" value="0"><button class="ghost" type="submit">Decline</button></form>')
+            from urllib.parse import quote_plus as _qp
+            _nav = ""
+            if job["status"] in ("assigned", "en_route_pickup"):
+                _dest = (f"{job['pickup_lat']},{job['pickup_lng']}" if job.get("pickup_lat") is not None
+                         else (job.get("pickup_postcode") or job.get("pickup_location") or ""))
+                if _dest:
+                    _lbl = "Pickup \u2014 " + str(job.get("pickup_location") or "")
+                    _nav = (f'<a href="/navigate?to={_qp(str(_dest))}&label={_qp(_lbl)}">'
+                            '<button type="button">\U0001F9ED Navigate to pickup</button></a> ')
+            elif job["status"] in ("arrived_pickup", "loaded", "en_route_dropoff"):
+                _dest = (f"{job['dropoff_lat']},{job['dropoff_lng']}" if job.get("dropoff_lat") is not None
+                         else (job.get("dropoff_postcode") or job.get("dropoff_location") or ""))
+                if _dest:
+                    _lbl = "Drop-off \u2014 " + str(job.get("dropoff_location") or "")
+                    _nav = (f'<a href="/navigate?to={_qp(str(_dest))}&label={_qp(_lbl)}">'
+                            '<button type="button">\U0001F9ED Navigate to drop-off</button></a> ')
+            actions = _nav + actions
+            quote = store.get_quote(job["quote_id"]) if job.get("quote_id") else None
+            price = gbp(int(quote["total_pence"])) if quote else "—"
+            job_rows.append(
+                f"<tr><td>{_esc(job.get('created_at', '')[:10])}</td>"
+                f"<td>{_esc(job.get('pickup_location'))} → {_esc(job.get('dropoff_location'))}</td>"
+                f"<td><span class='badge'>{_esc(job.get('status'))}</span></td><td>{_esc(price)}</td>"
+                f"<td>{actions}</td></tr>")
+        job_ids = {j["id"] for j in jobs}
+        captured = [p for p in store.all_payments()
+                    if p.get("job_id") in job_ids and p.get("status") in ("captured", "partially_refunded")]
+        earned = sum(int(p.get("driver_payout_pence") or 0) for p in captured)
+        notifications = store.list_notifications(driver["id"])
+        notif_html = "".join(
+            f'<div class="okbox">{_esc(n.get("created_at", "")[:10])} — {_esc(n.get("message"))}</div>'
+            for n in notifications[:5])
+        store.mark_notifications_read(driver["id"])
+        online = bool(driver.get("is_online"))
+        body = f"""
+{status_card}
+<div class="card"><h2 style="margin-top:0">{_esc(driver.get('name'))} · {_esc(reference or '')}</h2>
+<p>Verification status: <span class="badge">{_esc(status)}</span> ·
+Availability: <strong>{'online' if online else 'offline'}</strong></p>
+<form class="inline" method="post" action="/driver/online">
+<input type="hidden" name="is_online" value="{'0' if online else '1'}">
+<button type="submit">{'Go offline' if online else 'Go online'}</button></form>
+<p class="hint">Going online makes you eligible for automatic dispatch. For live
+jobs, also share your location on the <a href="/app">home page</a> panel
+"Operator: share my live location" with your reference {_esc(reference or '')} —
+dispatch matches the nearest approved, online operator.</p></div>
+<div class="card"><h2 style="margin-top:0">Your documents</h2>
+<table><tr><th>Document</th><th>On file</th><th>Expiry</th></tr>{doc_rows}</table>
+<p class="hint"><a href="/operator-documents?ref={_esc(reference or '')}">Upload or replace a document</a></p></div>
+{notif_html}
+<div class="card"><h2 style="margin-top:0">Your jobs &amp; earnings</h2>
+<p>Completed jobs: <strong>{_esc(driver.get('jobs_completed', 0))}</strong> ·
+Captured earnings (your 75% share): <strong>{gbp(earned)}</strong></p>
+<table><tr><th>Date</th><th>Journey</th><th>Status</th><th>Price</th><th>Actions</th></tr>
+{''.join(job_rows) if job_rows else '<tr><td colspan="5">No jobs assigned yet.</td></tr>'}</table></div>
+{CHAT_PANEL_HTML}"""
+        return _portal_page("Driver dashboard", body, account)
+
+    @app.post("/driver/jobs/{job_id}/status", include_in_schema=False)
+    def driver_job_status(job_id: str, status: str = Form(...),
+                          account: dict[str, Any] = Depends(require_driver)) -> Any:
+        job = store.get_job(job_id)
+        if job is None or job.get("driver_id") != account["user_id"]:
+            raise HTTPException(status_code=404, detail="job not found")
+        patch_job(job_id, JobPatch(status=status))
+        return RedirectResponse("/driver", status_code=303)
+
+    @app.post("/driver/online", include_in_schema=False)
+    def driver_online(is_online: str = Form(...),
+                      account: dict[str, Any] = Depends(require_driver)) -> Any:
+        patch_driver(account["user_id"], DriverPatch(is_online=is_online == "1"))
+        return RedirectResponse("/driver", status_code=303)
+
+    @app.post("/driver/offers/{offer_id}/respond", include_in_schema=False)
+    def driver_offer_respond(offer_id: str, accept: str = Form(...),
+                             account: dict[str, Any] = Depends(require_driver)) -> Any:
+        offer = store.get_offer(offer_id)
+        if offer is None or offer.get("driver_id") != account["user_id"]:
+            raise HTTPException(status_code=404, detail="offer not found")
+        respond_to_offer(store, offer_id, accept == "1")
+        return RedirectResponse("/driver", status_code=303)
+
+    # -- staff dashboard: health / exceptions / audit / legal ----------------
+    @app.get("/staff", include_in_schema=False)
+    def staff_dashboard(account: dict[str, Any] = Depends(require_staff)) -> Any:
+        headline = stats()
+        open_items = store.list_staff_queue(status="open")
+        by_kind: dict[str, int] = {}
+        for item in open_items:
+            by_kind[item.get("kind") or "?"] = by_kind.get(item.get("kind") or "?", 0) + 1
+        exception_rows = "".join(
+            f"<tr><td>{_esc(i.get('created_at', '')[:16].replace('T', ' '))}</td>"
+            f"<td><span class='badge'>{_esc(i.get('kind'))}</span></td><td>{_esc(i.get('reason'))}</td>"
+            f'<td><form class="inline" method="post" action="/staff/queue/{i["id"]}/resolve">'
+            '<button type="submit">Mark handled</button></form></td></tr>'
+            for i in open_items)
+        checks = store.list_verification_checks(limit=40)
+        audit_rows = "".join(
+            f"<tr><td>{_esc(c.get('created_at', '')[:16].replace('T', ' '))}</td>"
+            f"<td>{_esc(c.get('reference') or '')}</td>"
+            f"<td><span class='badge'>checked — {_esc(c.get('outcome'))}</span></td>"
+            f"<td>{_esc('; '.join(c.get('blockers') or []) or '—')}</td>"
+            f"<td>{_esc('; '.join(c.get('ambiguities') or []) or '—')}</td>"
+            f"<td>{_esc(c.get('trigger'))}</td></tr>"
+            for c in checks)
+        signups, _t = store.list_operator_signups(limit=100)
+        operator_rows = []
+        for s in signups:
+            driver = store.get_driver(s["driver_id"]) if s.get("driver_id") else None
+            if driver is None:
+                continue
+            current = driver.get("verification_status")
+            buttons = "".join(
+                f'<form class="inline" method="post" action="/staff/drivers/{driver["id"]}/verification">'
+                f'<input type="hidden" name="verification_status" value="{v}">'
+                f'<button type="submit">{v}</button></form> '
+                for v in ("approved", "suspended", "rejected") if v != current)
+            operator_rows.append(
+                f"<tr><td>{_esc(s.get('reference'))}</td><td>{_esc(driver.get('name'))}</td>"
+                f"<td><span class='badge'>{_esc(current)}</span></td>"
+                f"<td>{'online' if driver.get('is_online') else 'offline'}</td><td>{buttons}</td></tr>")
+        jobs, _jt = store.list_jobs(limit=25)
+        job_rows = "".join(
+            f"<tr><td>{_esc(j.get('created_at', '')[:10])}</td>"
+            f"<td>{_esc(j.get('pickup_location'))} → {_esc(j.get('dropoff_location'))}</td>"
+            f"<td><span class='badge'>{_esc(j.get('status'))}</span></td></tr>"
+            for j in jobs)
+        legal = store.list_legal_entries()
+        escalated = [e for e in legal if e.get("escalate_to_mario") and e.get("status") != "closed"]
+        legal_rows = "".join(
+            f"<tr><td>{_esc(e.get('received_at', '')[:10])}</td><td><span class='badge'>{_esc(e.get('kind'))}</span></td>"
+            f"<td>{_esc(e.get('title'))}<br><span class='hint'>{_esc(e.get('details'))} "
+            f"· ref {_esc(e.get('reference') or '—')} · by {_esc(e.get('raised_by') or '—')}</span></td>"
+            f"<td>{_esc(e.get('deadline') or '—')}</td><td>{_esc(e.get('status'))}</td>"
+            f"<td>{'⚠ Mario/solicitor' if e.get('escalate_to_mario') else ''}</td>"
+            f'<td><form method="post" action="/staff/legal/{e["id"]}">'
+            '<select name="status">'
+            + "".join(f'<option value="{v}"{" selected" if e.get("status") == v else ""}>{v}</option>'
+                      for v in ("open", "in_progress", "escalated", "closed"))
+            + '</select><input name="notes" placeholder="Notes" value="' + _esc(e.get("notes") or "") + '">'
+            '<label style="font-weight:400"><input type="checkbox" name="escalate" value="1" style="width:auto"'
+            + (" checked" if e.get("escalate_to_mario") else "") + '> Needs Mario / solicitor</label>'
+            '<button type="submit">Update</button></form></td></tr>'
+            for e in legal)
+        kinds = "".join(f"<option value='{k}'>{k}</option>"
+                        for k in ("complaint", "claim", "dsar", "dispute", "other"))
+        body = f"""
+<div class="card"><h2 style="margin-top:0">Platform health</h2>
+<p>Jobs: <strong>{headline['jobs_total']}</strong> ({headline['jobs_completed']} completed,
+{headline['jobs_cancelled']} cancelled) · Operators: <strong>{headline['drivers_total']}</strong>
+({headline['drivers_approved']} checked and approved, {headline['drivers_online']} online) ·
+Captured revenue: <strong>{headline['gross_revenue_gbp']}</strong> ·
+Operator payouts: {headline['driver_payouts_gbp']} · Platform fees: {headline['platform_fees_gbp']}</p>
+<p>Open exceptions by kind: <strong>{_esc(', '.join(f'{k} × {v}' for k, v in sorted(by_kind.items())) or 'none')}</strong></p>
+<p class="hint">Routine approvals, dispatch and suspensions are automated and never
+wait here. This view is for things about to go wrong and for legal items only.</p></div>
+<div class="card"><h2 style="margin-top:0">Exceptions</h2>
+<table><tr><th>When</th><th>Kind</th><th>Reason</th><th></th></tr>
+{exception_rows if exception_rows else '<tr><td colspan="4">No open exceptions.</td></tr>'}</table></div>
+<div class="card"><h2 style="margin-top:0">Legal log</h2>
+{f'<div class="errbox">{len(escalated)} item(s) flagged as needing Mario or a regulated solicitor.</div>' if escalated else ''}
+<table><tr><th>Received</th><th>Kind</th><th>Item</th><th>Deadline</th><th>Status</th><th>Escalation</th><th>Update</th></tr>
+{legal_rows if legal_rows else '<tr><td colspan="7">Nothing in the legal log.</td></tr>'}</table>
+<h3>Add a legal-log entry</h3>
+<form method="post" action="/staff/legal">
+<label>Kind</label><select name="kind">{kinds}</select>
+<label>Title</label><input name="title" required>
+<label>Details</label><textarea name="details" rows="3"></textarea>
+<label>Raised by</label><input name="raised_by">
+<label>Linked reference (job RNJ-… / operator RN-…)</label><input name="reference">
+<label>Deadline (blank = automatic: DSAR +1 month, complaint +8 weeks, else +28 days)</label>
+<input name="deadline" placeholder="YYYY-MM-DD">
+<label style="font-weight:400"><input type="checkbox" name="escalate" value="1" style="width:auto"> Needs Mario / regulated solicitor</label>
+<button type="submit">Add to legal log</button></form>
+<p class="hint">Housekeeping rule: complaints, claims, DSARs and disputes are worked
+from this log. Only items needing a regulated solicitor or Mario's own signature
+are escalated to him — everything else is handled inside the platform's records.</p></div>
+<div class="card"><h2 style="margin-top:0">Verification audit trail</h2>
+<p class="hint">Every automated check, with the values and wording found. Approvals are
+"checked and approved" with the check date — never "verified/guaranteed".
+Manual override is on the operators table below (monitoring, not a queue).</p>
+<table><tr><th>When</th><th>Operator</th><th>Outcome</th><th>Blockers</th><th>Ambiguities (approved under full-auto policy)</th><th>Trigger</th></tr>
+{audit_rows if audit_rows else '<tr><td colspan="6">No checks recorded yet.</td></tr>'}</table></div>
+<div class="card"><h2 style="margin-top:0">Operators (manual override)</h2>
+<table><tr><th>Ref</th><th>Name</th><th>Status</th><th>Availability</th><th>Override</th></tr>
+{''.join(operator_rows) if operator_rows else '<tr><td colspan="5">No operators yet.</td></tr>'}</table></div>
+<div class="card"><h2 style="margin-top:0">Latest jobs</h2>
+<table><tr><th>Date</th><th>Journey</th><th>Status</th></tr>
+{job_rows if job_rows else '<tr><td colspan="3">No jobs yet.</td></tr>'}</table></div>
+{CHAT_PANEL_HTML}"""
+        return _portal_page("Staff dashboard", body, account)
+
+    @app.post("/staff/queue/{item_id}/resolve", include_in_schema=False)
+    def staff_queue_resolve(item_id: str,
+                            account: dict[str, Any] = Depends(require_staff)) -> Any:
+        store.resolve_staff_item(item_id)
+        return RedirectResponse("/staff", status_code=303)
+
+    @app.post("/staff/drivers/{driver_id}/verification", include_in_schema=False)
+    def staff_driver_verification(driver_id: str, verification_status: str = Form(...),
+                                  account: dict[str, Any] = Depends(require_staff)) -> Any:
+        # Manual override — goes through exactly the same logic as PATCH /drivers/{id}.
+        patch_driver(driver_id, DriverPatch(verification_status=verification_status))
+        return RedirectResponse("/staff", status_code=303)
+
+    @app.post("/staff/legal", include_in_schema=False)
+    def staff_legal_add(kind: str = Form(...), title: str = Form(...),
+                        details: str = Form(""), raised_by: str = Form(""),
+                        reference: str = Form(""), deadline: str = Form(""),
+                        escalate: str = Form(""),
+                        account: dict[str, Any] = Depends(require_staff)) -> Any:
+        entry = open_legal_record(
+            store, kind=kind if kind in ("complaint", "claim", "dsar", "dispute") else "other",
+            title=title, details=details, name=raised_by or None,
+            reference=reference or None, escalate=escalate == "1")
+        if deadline.strip():
+            store.update_legal_entry(entry["id"], {"deadline": deadline.strip()})
+        return RedirectResponse("/staff", status_code=303)
+
+    @app.post("/staff/legal/{entry_id}", include_in_schema=False)
+    def staff_legal_update(entry_id: str, status: str = Form(...),
+                           notes: str = Form(""), escalate: str = Form(""),
+                           account: dict[str, Any] = Depends(require_staff)) -> Any:
+        store.update_legal_entry(entry_id, {
+            "status": status, "notes": notes, "escalate_to_mario": escalate == "1"})
+        return RedirectResponse("/staff", status_code=303)
+
+    # -- dispatch: operator offer responses ------------------------------------
+    @app.post("/api/v1/job-offers/{offer_id}/respond", tags=["drivers"])
+    def job_offer_respond(offer_id: str, body: OfferRespondIn,
+                          request: Request) -> dict[str, Any]:
+        offer = store.get_offer(offer_id)
+        if offer is None:
+            raise HTTPException(status_code=404, detail="offer not found")
+        account = _session_account(request)
+        if not (account and account.get("role") == "driver"
+                and account.get("user_id") == offer["driver_id"]):
+            signup = _verified_signup(body.operator_reference.strip().upper(), body.phone)
+            if signup.get("driver_id") != offer["driver_id"]:
+                raise HTTPException(status_code=403, detail="this offer belongs to another operator")
+        try:
+            return respond_to_offer(store, offer_id, body.accept)
+        except NotFoundError:
+            raise HTTPException(status_code=404, detail="offer not found")
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    # -- automation admin (cron-callable) ---------------------------------------
+    @app.post("/admin/auto-verify", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def admin_auto_verify(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        targets: list[str] = []
+        if body and body.get("driver_id"):
+            targets = [str(body["driver_id"])]
+        else:
+            drivers, _ = store.list_drivers(limit=500)
+            targets = [d["id"] for d in drivers
+                       if d.get("verification_status") in ("pending", "suspended")]
+        results = [run_auto_verification(store, did, trigger="admin_rerun")
+                   for did in targets]
+        return {"checked": len(results),
+                "outcomes": {o: sum(1 for r in results if r["outcome"] == o)
+                             for o in ("approved", "hard_fail", "review")}}
+
+    @app.post("/admin/expiry-sweep", tags=["drivers"], dependencies=[Depends(require_api_key)])
+    def admin_expiry_sweep() -> dict[str, Any]:
+        return run_expiry_sweep(store)
+
+    @app.post("/admin/dispatch-tick", tags=["jobs"], dependencies=[Depends(require_api_key)])
+    def admin_dispatch_tick() -> dict[str, Any]:
+        return run_dispatch_tick(store)
+
+    # -- in-platform assistant ---------------------------------------------------
+    @app.get("/chat", include_in_schema=False)
+    def chat_page(request: Request) -> Any:
+        account = _session_account(request)
+        return _portal_page("Assistant", CHAT_PANEL_HTML, account)
+
+    @app.post("/chat/message", tags=["chat"])
+    def chat_message(body: ChatIn, request: Request) -> dict[str, Any]:
+        account = _session_account(request)
+        ctx = _chat_context(store, account)
+        lowered = body.message.lower()
+        # Legal/complaint intakes always run deterministically — they write
+        # records and must never be improvised by a model.
+        force_deterministic = any(k in lowered for k in _LEGAL_KEYWORDS + _COMPLAINT_KEYWORDS)
+        result: Optional[dict[str, str]] = None
+        if not force_deterministic and os.environ.get("AI_CHAT_API_KEY"):
+            llm_text = llm_chat_reply(store, ctx, body.message)
+            if llm_text:
+                result = {"reply": llm_text, "intent": "llm"}
+        if result is None:
+            result = chat_handle(store, ctx, body.message, actions={
+                "find_job_by_reference": find_job_by_reference,
+                "patch_job": lambda jid, fields: patch_job(jid, JobPatch(**fields)),
+            })
+        try:
+            store.add_chat_message({
+                "id": _new_id(), "account_id": (account or {}).get("id"),
+                "role": ctx.get("role", "guest"), "reference": ctx.get("reference"),
+                "job_id": None, "user_message": body.message,
+                "assistant_reply": result["reply"], "intent": result["intent"],
+                "created_at": _now_iso(),
+            })
+        except Exception:
+            logger.exception("chat transcript write failed")
+        return {"reply": result["reply"], "intent": result["intent"]}
 
     return app
 
